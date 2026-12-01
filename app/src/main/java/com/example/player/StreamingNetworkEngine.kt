@@ -580,4 +580,72 @@ object StreamingNetworkEngine {
             }
         }
     }
+
+    private val manifestPrewarmTimestamps = ConcurrentHashMap<String, Long>()
+    private const val MAX_MANIFEST_PREWARM_READ_BYTES = 64 * 1024
+
+    /**
+     * Pre-warms DNS, TLS/HTTP2 sockets, and CDN edge cache for an upcoming episode/film or
+     * external audio stream (debounced per URL for 60s).
+     * - For HLS/DASH manifests (`.m3u8`/`.mpd`), executes a bounded <=64 KB GET to warm the
+     *   CDN POP and keep-alive connection.
+     * - For direct progressive videos/audio, falls back to origin HEAD pre-warming so large media
+     *   bodies are never wasted.
+     */
+    fun prewarmMediaManifest(
+        mediaUrl: String?,
+        okHttpClient: OkHttpClient,
+        headers: Map<String, String> = emptyMap(),
+        clockMs: () -> Long = SystemClock::elapsedRealtime
+    ) {
+        if (mediaUrl.isNullOrBlank()) return
+        val trimmed = mediaUrl.trim()
+        if (!trimmed.startsWith("http://", ignoreCase = true) &&
+            !trimmed.startsWith("https://", ignoreCase = true)
+        ) {
+            return
+        }
+        prewarmOrigin(trimmed, okHttpClient, clockMs)
+
+        val lower = trimmed.lowercase(Locale.ROOT)
+        val isManifest = lower.contains(".m3u8") || lower.contains(".mpd")
+        if (!isManifest) return
+
+        val now = clockMs()
+        val last = manifestPrewarmTimestamps[trimmed]
+        if (last != null && now - last < PREWARM_COOLDOWN_MS) return
+        if (manifestPrewarmTimestamps.size >= MAX_PREWARM_HOSTS) {
+            manifestPrewarmTimestamps.clear()
+        }
+        manifestPrewarmTimestamps[trimmed] = now
+
+        prewarmExecutor.execute {
+            runCatching {
+                val quickClient = okHttpClient.newBuilder()
+                    .connectTimeout(4, TimeUnit.SECONDS)
+                    .readTimeout(4, TimeUnit.SECONDS)
+                    .callTimeout(5, TimeUnit.SECONDS)
+                    .build()
+                val reqBuilder = Request.Builder()
+                    .url(trimmed)
+                    .get()
+                    .header("User-Agent", CinePlayerManager.DEFAULT_USER_AGENT)
+                headers.forEach { (k, v) ->
+                    if (k.isNotBlank() && v.isNotBlank()) {
+                        reqBuilder.header(k, v)
+                    }
+                }
+                quickClient.newCall(reqBuilder.build()).execute().use { resp ->
+                    val source = resp.body?.source() ?: return@use
+                    val buf = ByteArray(8 * 1024)
+                    var remaining = MAX_MANIFEST_PREWARM_READ_BYTES
+                    while (remaining > 0) {
+                        val n = source.read(buf, 0, minOf(buf.size, remaining))
+                        if (n <= 0) break
+                        remaining -= n
+                    }
+                }
+            }
+        }
+    }
 }

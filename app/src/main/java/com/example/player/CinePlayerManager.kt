@@ -112,8 +112,8 @@ class CinePlayerManager(context: Context) {
         const val MAX_TARGET_BUFFER_BYTES = 40 * 1024 * 1024
         const val MIN_BUFFER_MS = 20_000
         const val MAX_BUFFER_MS = 45_000
-        const val BUFFER_FOR_PLAYBACK_MS = 2_500
-        const val BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS = 6_000
+        const val BUFFER_FOR_PLAYBACK_MS = 1_250
+        const val BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS = 3_500
         const val SAFE_LARGE_HEAP_BACK_BUFFER_MS = 5_000
         const val TV_SAFE_MAX_VIDEO_WIDTH = 1920
         const val TV_SAFE_MAX_VIDEO_HEIGHT = 1080
@@ -276,9 +276,17 @@ class CinePlayerManager(context: Context) {
     private val mediaSourceFactory = DefaultMediaSourceFactory(smartEdgeDataSourceFactory, extractorsFactory)
         .setLoadErrorHandlingPolicy(loadErrorHandlingPolicy)
 
-    // Dedicated direct factories for external audio URLs (.m3u8 / DASH / direct audio) so external
-    // playlists never overwrite the primary video's ParallelPrefetchManager manifest state.
-    private val externalAudioHlsFactory = HlsMediaSource.Factory(directDataSourceFactory)
+    // Dedicated isolated lightweight prefetcher for external audio HLS playlists (4 MB RAM cap,
+    // 1 worker) so external audio segments prefetch in parallel without ever colliding with the
+    // primary video's ParallelPrefetchManager manifest state or competing for video RAM budget.
+    val externalAudioPrefetchManager = ParallelHlsPrefetchManager(
+        config = ParallelPrefetchConfig.forExternalAudio(),
+        upstreamFactory = directDataSourceFactory
+    )
+    private val externalAudioPrefetchedDataSourceFactory =
+        externalAudioPrefetchManager.createDataSourceFactory()
+
+    private val externalAudioHlsFactory = HlsMediaSource.Factory(externalAudioPrefetchedDataSourceFactory)
         .setExtractorFactory(DefaultHlsExtractorFactory(tolerantTsFlags, true))
         .setLoadErrorHandlingPolicy(loadErrorHandlingPolicy)
         .setAllowChunklessPreparation(true)
@@ -295,8 +303,8 @@ class CinePlayerManager(context: Context) {
         /* individualAllocationSize = */ C.DEFAULT_BUFFER_SEGMENT_SIZE
     )
 
-    // Strict heap-capped LoadControl: provides a generous 20–45s jitter cushion and 6s post-rebuffer
-    // recovery while ALWAYS enforcing targetBufferBytes over time thresholds to prevent OOMs on 1 GB TVs.
+    // Strict heap-capped LoadControl: 1.25s fast Time-To-First-Frame & 3.5s post-rebuffer recovery
+    // with a generous 20–45s jitter cushion while ALWAYS enforcing targetBufferBytes over time thresholds.
     private val loadControl = DefaultLoadControl.Builder()
         .setAllocator(allocator)
         .setBufferDurationsMs(
@@ -704,6 +712,7 @@ class CinePlayerManager(context: Context) {
                 val targetUrl = candidateUrls.getOrNull(activeMirrorIndex) ?: activeMediaUri
                 if (!targetUrl.isNullOrBlank()) {
                     parallelPrefetchManager.clearMemoryOnly()
+                    externalAudioPrefetchManager.clearMemoryOnly()
                     onTransportAutoFallback?.invoke("HTTP/3 QUIC error → Switched to HTTP/2 TCP")
                     prepareResolvedUrl(
                         targetUrl = targetUrl,
@@ -895,6 +904,7 @@ class CinePlayerManager(context: Context) {
 
         // Fresh media resets per-session prefetch queue, QUIC watchdog, failed codec blocklist & cache bypass
         parallelPrefetchManager.resetSession()
+        externalAudioPrefetchManager.resetSession()
         quicWatchdog.reset()
         bypassEdgeCacheForSession = false
         sessionBlockedCodecs.clear()
@@ -966,6 +976,7 @@ class CinePlayerManager(context: Context) {
 
     private fun triggerAutoHttp2Recovery(reason: String) {
         parallelPrefetchManager.clearMemoryOnly()
+        externalAudioPrefetchManager.clearMemoryOnly()
         onTransportAutoFallback?.invoke(reason)
         val targetUrl = candidateUrls.getOrNull(activeMirrorIndex) ?: activeMediaUri
         // If playback is actively stalled/buffering on a stuck QUIC socket, immediately reconnect
@@ -994,6 +1005,7 @@ class CinePlayerManager(context: Context) {
         preferredTransportMode = mode
         quicWatchdog.reset()
         parallelPrefetchManager.clearMemoryOnly()
+        externalAudioPrefetchManager.clearMemoryOnly()
         _state.update { it.copy(preferredTransportMode = mode) }
         if (changed && reloadActiveStream) {
             reloadActiveStreamAtCurrentPosition()
@@ -1030,6 +1042,7 @@ class CinePlayerManager(context: Context) {
             runCatching { okHttpClient.connectionPool.evictAll() }
             runCatching { streamingOkHttpClient.connectionPool.evictAll() }
             parallelPrefetchManager.clearMemoryOnly()
+            externalAudioPrefetchManager.clearMemoryOnly()
             if (reloadActiveStream) {
                 reloadActiveStreamAtCurrentPosition()
             }
@@ -1318,6 +1331,22 @@ class CinePlayerManager(context: Context) {
             audioDelayMs = _state.value.audioDelayMs,
             isExternalAudioActive = expectExternalAudioActive
         )
+        // Resume-aware HLS prefetching: start warming from the exact Continue Watching / seek target
+        // instead of wasting bandwidth on segments 0..2 when resuming deep into a film or episode.
+        parallelPrefetchManager.setTargetStartPositionMs(effectiveStartMs)
+        externalAudioPrefetchManager.setTargetStartPositionMs(effectiveStartMs)
+        if (!activeMediaIsLocal) {
+            StreamingNetworkEngine.prewarmOrigin(targetUrl, streamingOkHttpClient)
+        }
+        externalAudios.forEach { extAudio ->
+            if (!extAudio.url.startsWith("content://") && !extAudio.url.startsWith("file://")) {
+                StreamingNetworkEngine.prewarmMediaManifest(
+                    mediaUrl = extAudio.url,
+                    okHttpClient = streamingOkHttpClient,
+                    headers = activeHeaders
+                )
+            }
+        }
         cancelPendingAudioDelayRealign()
         player.setMediaSource(finalMediaSource, effectiveStartMs)
         player.prepare()
@@ -1557,6 +1586,7 @@ class CinePlayerManager(context: Context) {
         cancelPendingAudioDelayRealign()
         syncPlaybackProgress()
         parallelPrefetchManager.resetSession()
+        externalAudioPrefetchManager.resetSession()
         player.playWhenReady = false
         player.clearVideoSurface()
         player.stop()
@@ -1817,6 +1847,7 @@ class CinePlayerManager(context: Context) {
     fun release() {
         cancelPendingAudioDelayRealign()
         parallelPrefetchManager.release()
+        externalAudioPrefetchManager.release()
         volumeBooster.release()
         player.removeAnalyticsListener(analyticsListener)
         player.removeListener(listener)

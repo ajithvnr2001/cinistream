@@ -107,37 +107,74 @@ object MediaEdgeCache {
     }
 
     /**
+     * Pre-warms the phone/tablet [SimpleCache] SQLite index on a low-priority background daemon
+     * thread so cold app launch never blocks the Main Thread on disk I/O while keeping cache warm
+     * before playback starts. No-op on TV / low-RAM RAM-Direct devices.
+     */
+    fun warmUpAsync(context: Context) {
+        val appCtx = context.applicationContext
+        if (isRamDirectMode(appCtx) || simpleCache != null) return
+        Thread({
+            runCatching { getOrCreate(appCtx) }
+        }, "CineStream-CacheWarmup").apply {
+            isDaemon = true
+            priority = Thread.MIN_PRIORITY + 1
+            start()
+        }
+    }
+
+    /**
      * Wraps [directDataSourceFactory] with fast 128 KB-buffered disk caching on modern phones and
      * tablets, while routing constrained Android TVs directly through RAM-only streaming so slow
      * TV eMMC flash writes never throttle HLS/DASH/MKV loader threads.
+     *
+     * Lazily resolves [SimpleCache] on ExoPlayer's background loader thread on first read so cold
+     * start never runs SQLite or disk scans on the Main Thread.
      */
     fun createSmartDataSourceFactory(
         context: Context,
         directDataSourceFactory: DataSource.Factory,
         bypassCacheProvider: () -> Boolean = { false }
     ): DataSource.Factory {
-        if (isRamDirectMode(context)) {
+        val appCtx = context.applicationContext
+        if (isRamDirectMode(appCtx)) {
             maxBytes = 0L
             return directDataSourceFactory
         }
-        val cache = getOrCreate(context) ?: return directDataSourceFactory
-        val cacheSinkFactory = CacheDataSink.Factory()
-            .setCache(cache)
-            .setFragmentSize(MAX_CACHE_FILE_SIZE_BYTES)
-            .setBufferSize(WRITE_BUFFER_SIZE_BYTES)
+        maxBytes = CdnMirrorResolver.MOBILE_DISK_CACHE_MAX_BYTES
 
-        val cacheDataSourceFactory = CacheDataSource.Factory()
-            .setCache(cache)
-            .setUpstreamDataSourceFactory(directDataSourceFactory)
-            .setCacheWriteDataSinkFactory(cacheSinkFactory)
-            .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+        var cachedFactoryRef: CacheDataSource.Factory? = null
+        val factoryLock = Any()
+
+        fun resolveCachedFactory(): CacheDataSource.Factory? {
+            cachedFactoryRef?.let { return it }
+            return synchronized(factoryLock) {
+                cachedFactoryRef?.let { return it }
+                val cache = getOrCreate(appCtx) ?: return null
+                val cacheSinkFactory = CacheDataSink.Factory()
+                    .setCache(cache)
+                    .setFragmentSize(MAX_CACHE_FILE_SIZE_BYTES)
+                    .setBufferSize(WRITE_BUFFER_SIZE_BYTES)
+                CacheDataSource.Factory()
+                    .setCache(cache)
+                    .setUpstreamDataSourceFactory(directDataSourceFactory)
+                    .setCacheWriteDataSinkFactory(cacheSinkFactory)
+                    .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+                    .also { cachedFactoryRef = it }
+            }
+        }
 
         return DataSource.Factory {
-            SmartEdgeCacheDataSource(
-                cachedDataSource = cacheDataSourceFactory.createDataSource(),
-                directDataSource = directDataSourceFactory.createDataSource(),
-                bypassCacheProvider = bypassCacheProvider
-            )
+            val cachedFactory = resolveCachedFactory()
+            if (cachedFactory == null) {
+                directDataSourceFactory.createDataSource()
+            } else {
+                SmartEdgeCacheDataSource(
+                    cachedDataSource = cachedFactory.createDataSource(),
+                    directDataSource = directDataSourceFactory.createDataSource(),
+                    bypassCacheProvider = bypassCacheProvider
+                )
+            }
         }
     }
 }

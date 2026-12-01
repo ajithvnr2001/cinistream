@@ -1089,8 +1089,14 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
                     selectedCollectionForSheet = item
                 )
             }
-            val firstMovieUrl = item.orderedCollectionMovies().firstOrNull()?.url
-            StreamingNetworkEngine.prewarmOrigin(firstMovieUrl, playerManager.okHttpClient)
+            val firstMovie = item.orderedCollectionMovies().firstOrNull()
+            if (firstMovie != null) {
+                StreamingNetworkEngine.prewarmMediaManifest(
+                    mediaUrl = firstMovie.url,
+                    okHttpClient = playerManager.okHttpClient,
+                    headers = firstMovie.headers
+                )
+            }
             // Trigger lazy per-movie IMDb lookup if any film inside this collection is still missing metadata
             if (item.collectionMovies.any {
                     it.imageUrl.isNullOrBlank() || it.imdbRating.isNullOrBlank() || it.imdbId.isNullOrBlank()
@@ -1107,8 +1113,14 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
                     selectedCollectionForSheet = null
                 )
             }
-            val firstEpUrl = item.seasons.firstOrNull()?.episodes?.firstOrNull()?.url
-            StreamingNetworkEngine.prewarmOrigin(firstEpUrl, playerManager.okHttpClient)
+            val firstEp = item.seasons.firstOrNull()?.episodes?.firstOrNull()
+            if (firstEp != null) {
+                StreamingNetworkEngine.prewarmMediaManifest(
+                    mediaUrl = firstEp.url,
+                    okHttpClient = playerManager.okHttpClient,
+                    headers = firstEp.headers
+                )
+            }
             return
         }
         viewModelScope.launch {
@@ -1226,7 +1238,18 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
             )
             val nextMovie = collection.findNextCollectionMovie(movie.id)
             if (nextMovie != null) {
-                StreamingNetworkEngine.prewarmOrigin(nextMovie.url, playerManager.okHttpClient)
+                StreamingNetworkEngine.prewarmMediaManifest(
+                    mediaUrl = nextMovie.url,
+                    okHttpClient = playerManager.okHttpClient,
+                    headers = nextMovie.headers
+                )
+                nextMovie.externalAudios.firstOrNull()?.url?.let { extUrl ->
+                    StreamingNetworkEngine.prewarmMediaManifest(
+                        mediaUrl = extUrl,
+                        okHttpClient = playerManager.okHttpClient,
+                        headers = nextMovie.headers
+                    )
+                }
             }
         }
     }
@@ -1327,7 +1350,18 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
             )
             val nextEp = series.findNextEpisode(episode.id)
             if (nextEp != null) {
-                StreamingNetworkEngine.prewarmOrigin(nextEp.url, playerManager.okHttpClient)
+                StreamingNetworkEngine.prewarmMediaManifest(
+                    mediaUrl = nextEp.url,
+                    okHttpClient = playerManager.okHttpClient,
+                    headers = nextEp.headers
+                )
+                nextEp.externalAudios.firstOrNull()?.url?.let { extUrl ->
+                    StreamingNetworkEngine.prewarmMediaManifest(
+                        mediaUrl = extUrl,
+                        okHttpClient = playerManager.okHttpClient,
+                        headers = nextEp.headers
+                    )
+                }
             }
         }
     }
@@ -2984,6 +3018,21 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
         val series = _jsonPlaylistState.value.allItems.firstOrNull { it.id == seriesId } ?: return false
         val nextEp = series.findNextEpisode(session.episodeId) ?: return false
         if (!forceImmediateOnEnd && dismissedUpNextEpisodeId == nextEp.id) return false
+
+        // Pre-warm the upcoming episode's CDN origin, HLS/DASH manifest, and external audio URLs
+        // during the 10-second Up-Next countdown so playback begins near-instantly on transition.
+        StreamingNetworkEngine.prewarmMediaManifest(
+            mediaUrl = nextEp.url,
+            okHttpClient = playerManager.okHttpClient,
+            headers = nextEp.headers
+        )
+        nextEp.externalAudios.forEach { spec ->
+            StreamingNetworkEngine.prewarmMediaManifest(
+                mediaUrl = spec.url,
+                okHttpClient = playerManager.okHttpClient,
+                headers = nextEp.headers
+            )
+        }
 
         val totalSecs = 10
         _upNextCountdown.value = UpNextCountdownState(

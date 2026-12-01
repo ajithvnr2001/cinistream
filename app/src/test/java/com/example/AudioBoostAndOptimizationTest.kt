@@ -76,7 +76,8 @@ class AudioBoostAndOptimizationTest {
         )
         assertTrue(com.example.player.CinePlayerManager.MIN_BUFFER_MS >= 20_000)
         assertTrue(com.example.player.CinePlayerManager.MAX_BUFFER_MS >= 45_000)
-        assertTrue(com.example.player.CinePlayerManager.BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS >= 6_000)
+        assertEquals(1_250, com.example.player.CinePlayerManager.BUFFER_FOR_PLAYBACK_MS)
+        assertEquals(3_500, com.example.player.CinePlayerManager.BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS)
 
         val ctx = androidx.test.core.app.ApplicationProvider
             .getApplicationContext<android.content.Context>()
@@ -619,5 +620,295 @@ class AudioBoostAndOptimizationTest {
         assertEquals(12.toByte(), bytes[2048])
         assertEquals(13.toByte(), bytes[3072])
         entry.releaseAfterConsumerClose()
+    }
+
+    @Test
+    fun v140ResumeAwareHlsPrefetchJumpsToTargetAndPrependsMapAndKey() {
+        val mediaPlaylist = """
+            #EXTM3U
+            #EXT-X-VERSION:7
+            #EXT-X-TARGETDURATION:6
+            #EXT-X-MAP:URI="init.mp4"
+            #EXT-X-KEY:METHOD=AES-128,URI="keys/stream.key"
+            #EXTINF:6.0,
+            seg_000.m4s
+            #EXTINF:6.0,
+            seg_001.m4s
+            #EXTINF:6.0,
+            seg_002.m4s
+            #EXTINF:6.0,
+            seg_003.m4s
+            #EXTINF:6.0,
+            seg_004.m4s
+            #EXTINF:6.0,
+            seg_005.m4s
+            #EXT-X-ENDLIST
+        """.trimIndent()
+
+        val index = com.example.player.HlsSegmentIndex()
+        // Resuming at 19.5s should skip seg_000..seg_002 (0..18s) and start directly at seg_003,
+        // while always prepending init.mp4 (#EXT-X-MAP) and stream.key (#EXT-X-KEY) for 0ms start!
+        val initial = index.indexPlaylist(
+            playlistUrl = "https://cdn.example.com/hls/v1080/index.m3u8",
+            content = mediaPlaylist,
+            initialPrefetchCount = 2,
+            targetStartPositionMs = 19_500L
+        )
+        assertEquals(
+            listOf(
+                "https://cdn.example.com/hls/v1080/init.mp4",
+                "https://cdn.example.com/hls/v1080/keys/stream.key",
+                "https://cdn.example.com/hls/v1080/seg_003.m4s",
+                "https://cdn.example.com/hls/v1080/seg_004.m4s"
+            ),
+            initial
+        )
+        assertTrue(index.isIndexedSegment("https://cdn.example.com/hls/v1080/init.mp4"))
+        assertTrue(index.isIndexedSegment("https://cdn.example.com/hls/v1080/keys/stream.key"))
+        assertTrue(
+            "Auxiliary init/key entries must never be evicted as stale during playback",
+            !index.isOutsideActiveWindow(
+                currentUrl = "https://cdn.example.com/hls/v1080/seg_005.m4s",
+                candidateUrl = "https://cdn.example.com/hls/v1080/init.mp4",
+                windowSize = 2
+            )
+        )
+        assertEquals(
+            "METHOD=NONE keys must be ignored",
+            emptyList<String>(),
+            com.example.player.HlsSegmentIndex.parseMediaPlaylistDetailed(
+                "https://cdn.example.com/hls/index.m3u8",
+                "#EXTM3U\n#EXT-X-KEY:METHOD=NONE,URI=\"ignored.key\"\n#EXTINF:4.0,\nseg0.ts"
+            ).keyUrls
+        )
+    }
+
+    @Test
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+    fun v140ZeroWaitProgressiveStreamingAvoidsProbeOverheadAndTriggersLazyLookahead() {
+        val totalSize = 600 * 1024 // 600 KB progressive file
+        val fileBytes = ByteArray(totalSize) { idx -> (idx % 251).toByte() }
+        val videoUrl = "https://cdn.example.com/movies/sample.mp4"
+        val rangeOpenOffsets = java.util.Collections.synchronizedList(mutableListOf<Long>())
+
+        val fakeRangeUpstreamFactory = androidx.media3.datasource.DataSource.Factory {
+            object : androidx.media3.datasource.DataSource {
+                private var offset = 0
+                private var remaining = 0
+                private var uri: android.net.Uri? = null
+                private var headers: Map<String, List<String>> = emptyMap()
+
+                override fun addTransferListener(transferListener: androidx.media3.datasource.TransferListener) {}
+
+                override fun open(dataSpec: androidx.media3.datasource.DataSpec): Long {
+                    rangeOpenOffsets.add(dataSpec.position)
+                    uri = dataSpec.uri
+                    offset = dataSpec.position.toInt().coerceIn(0, totalSize)
+                    val avail = (totalSize - offset).coerceAtLeast(0)
+                    remaining = if (dataSpec.length != androidx.media3.common.C.LENGTH_UNSET.toLong()) {
+                        minOf(avail, dataSpec.length.toInt())
+                    } else {
+                        avail
+                    }
+                    val end = (offset + remaining - 1).coerceAtLeast(offset)
+                    headers = mapOf(
+                        "Accept-Ranges" to listOf("bytes"),
+                        "Content-Type" to listOf("video/mp4"),
+                        "Content-Range" to listOf("bytes $offset-$end/$totalSize")
+                    )
+                    return remaining.toLong()
+                }
+
+                override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                    if (remaining <= 0) return androidx.media3.common.C.RESULT_END_OF_INPUT
+                    val n = minOf(length, remaining)
+                    System.arraycopy(fileBytes, this.offset, buffer, offset, n)
+                    this.offset += n
+                    remaining -= n
+                    return n
+                }
+
+                override fun getResponseHeaders(): Map<String, List<String>> = headers
+                override fun getUri(): android.net.Uri? = uri
+                override fun close() {}
+            }
+        }
+
+        val config = com.example.player.ParallelPrefetchConfig(
+            hlsPrefetchAheadCount = 2,
+            hlsMaxCacheBytes = 4 * 1024 * 1024,
+            hlsMaxSingleSegmentBytes = 2 * 1024 * 1024,
+            progressiveChunkBytes = 300 * 1024, // 300 KB chunks -> 2 chunks total
+            progressiveLookaheadChunks = 2,
+            workerThreads = 2
+        )
+        val manager = com.example.player.ParallelHlsPrefetchManager(config, fakeRangeUpstreamFactory)
+        try {
+            val factory = manager.createDataSourceFactory()
+
+            // 1. Short 32 KB moov/Cues probe at offset 0 must stream live with ZERO background lookahead chunks!
+            val probeDs = factory.createDataSource()
+            probeDs.open(androidx.media3.datasource.DataSpec(android.net.Uri.parse(videoUrl), 0L, androidx.media3.common.C.LENGTH_UNSET.toLong()))
+            val probeBuf = ByteArray(32 * 1024)
+            var probeRead = 0
+            while (probeRead < probeBuf.size) {
+                val n = probeDs.read(probeBuf, probeRead, probeBuf.size - probeRead)
+                if (n <= 0) break
+                probeRead += n
+            }
+            probeDs.close()
+            Thread.sleep(80L)
+            assertEquals(32 * 1024, probeRead)
+            assertEquals("Short moov probe must only open chunk 0 and spawn zero background lookahead", listOf(0L), rangeOpenOffsets.toList())
+
+            // 2. Sustained sequential read past 256 KB triggers lazy parallel lookahead for chunk 1 (300 KB)
+            //    and seamlessly delivers all 600 KB byte-for-byte across the chunk boundary.
+            rangeOpenOffsets.clear()
+            val playDs = factory.createDataSource()
+            playDs.open(androidx.media3.datasource.DataSpec(android.net.Uri.parse(videoUrl), 0L, androidx.media3.common.C.LENGTH_UNSET.toLong()))
+            val output = java.io.ByteArrayOutputStream(totalSize)
+            val readBuf = ByteArray(16 * 1024)
+            while (true) {
+                val n = playDs.read(readBuf, 0, readBuf.size)
+                if (n == androidx.media3.common.C.RESULT_END_OF_INPUT) break
+                if (n > 0) output.write(readBuf, 0, n)
+            }
+            playDs.close()
+
+            val streamed = output.toByteArray()
+            assertEquals(totalSize, streamed.size)
+            assertTrue("Streamed progressive bytes must match source byte-for-byte", fileBytes.contentEquals(streamed))
+            assertTrue(
+                "Sequential read > 256 KB must trigger range lookahead for chunk 1 at offset 307200",
+                rangeOpenOffsets.contains(300L * 1024L)
+            )
+        } finally {
+            manager.release()
+        }
+    }
+
+    @Test
+    fun v140ExtensionlessSignedCdnAndQueryParamProgressiveDetectionWorkSafely() {
+        // Query-param extension hints (e.g. signed R2/S3/TorBox URLs)
+        assertTrue(
+            com.example.player.HlsSegmentIndex.isProgressiveVideoUrl(
+                android.net.Uri.parse("https://cdn.torbox.app/dl/abc123?filename=interstellar.mkv&sig=xyz")
+            )
+        )
+        assertTrue(
+            com.example.player.HlsSegmentIndex.isProgressiveVideoUrl(
+                android.net.Uri.parse("https://files.example.com/stream/movie.m4v?token=1")
+            )
+        )
+        assertTrue(
+            !com.example.player.HlsSegmentIndex.isProgressiveVideoUrl(
+                android.net.Uri.parse("https://cdn.example.com/dl/987654?sig=opaque")
+            )
+        )
+
+        // Response-header detection for extensionless video/* and large octet-stream responses
+        assertTrue(
+            com.example.player.HlsSegmentIndex.isLikelyProgressiveVideoResponse(
+                headers = mapOf(
+                    "Accept-Ranges" to listOf("bytes"),
+                    "Content-Type" to listOf("video/x-matroska")
+                ),
+                contentLength = 50L * 1024L * 1024L,
+                minChunkBytes = 2L * 1024L * 1024L
+            )
+        )
+        assertTrue(
+            com.example.player.HlsSegmentIndex.isLikelyProgressiveVideoResponse(
+                headers = mapOf(
+                    "Accept-Ranges" to listOf("bytes"),
+                    "Content-Type" to listOf("application/octet-stream")
+                ),
+                contentLength = 12L * 1024L * 1024L,
+                minChunkBytes = 2L * 1024L * 1024L
+            )
+        )
+        // Small octet-stream or HLS playlist or non-range response must NEVER be promoted
+        assertTrue(
+            !com.example.player.HlsSegmentIndex.isLikelyProgressiveVideoResponse(
+                headers = mapOf(
+                    "Accept-Ranges" to listOf("bytes"),
+                    "Content-Type" to listOf("application/octet-stream")
+                ),
+                contentLength = 3L * 1024L * 1024L,
+                minChunkBytes = 2L * 1024L * 1024L
+            )
+        )
+        assertTrue(
+            !com.example.player.HlsSegmentIndex.isLikelyProgressiveVideoResponse(
+                headers = mapOf(
+                    "Accept-Ranges" to listOf("bytes"),
+                    "Content-Type" to listOf("application/vnd.apple.mpegurl")
+                ),
+                contentLength = 50L * 1024L * 1024L,
+                minChunkBytes = 2L * 1024L * 1024L
+            )
+        )
+    }
+
+    @Test
+    fun v140ExternalAudioPrefetchConfigAndManifestPrewarmWithDebounceWork() {
+        val extCfg = com.example.player.ParallelPrefetchConfig.forExternalAudio()
+        assertEquals(2, extCfg.hlsPrefetchAheadCount)
+        assertEquals(4 * 1024 * 1024, extCfg.hlsMaxCacheBytes)
+        assertEquals(2 * 1024 * 1024, extCfg.hlsMaxSingleSegmentBytes)
+        assertEquals(1, extCfg.workerThreads)
+
+        // Live local HttpServer verification of prewarmMediaManifest() + custom headers + 60s debounce
+        val manifestGetHits = java.util.concurrent.atomic.AtomicInteger(0)
+        val receivedToken = java.util.concurrent.atomic.AtomicReference<String?>(null)
+        val server = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/") { ex ->
+            val body = "#EXTM3U\n#EXTINF:6.0,\nseg0.m4s\n".toByteArray()
+            if (ex.requestMethod.equals("GET", ignoreCase = true) && ex.requestURI.path.endsWith(".m3u8")) {
+                manifestGetHits.incrementAndGet()
+                receivedToken.set(ex.requestHeaders.getFirst("X-Prewarm-Token"))
+                ex.sendResponseHeaders(200, body.size.toLong())
+                ex.responseBody.use { it.write(body) }
+            } else {
+                ex.sendResponseHeaders(200, -1L)
+                ex.close()
+            }
+        }
+        server.start()
+        try {
+            val port = server.address.port
+            val manifestUrl = "http://127.0.0.1:$port/ep2/master.m3u8?v=40"
+            val client = okhttp3.OkHttpClient()
+            var fakeNowMs = 100_000L
+
+            com.example.player.StreamingNetworkEngine.prewarmMediaManifest(
+                mediaUrl = manifestUrl,
+                okHttpClient = client,
+                headers = mapOf("X-Prewarm-Token" to "cine-v140"),
+                clockMs = { fakeNowMs }
+            )
+            val deadline = System.currentTimeMillis() + 3_000L
+            while (manifestGetHits.get() < 1 && System.currentTimeMillis() < deadline) {
+                Thread.sleep(25L)
+            }
+            assertEquals("Manifest prewarm must execute bounded GET for .m3u8", 1, manifestGetHits.get())
+            assertEquals("cine-v140", receivedToken.get())
+
+            // Calling again within 60s cooldown must be debounced (still 1 hit)
+            fakeNowMs += 10_000L
+            com.example.player.StreamingNetworkEngine.prewarmMediaManifest(
+                mediaUrl = manifestUrl,
+                okHttpClient = client,
+                headers = mapOf("X-Prewarm-Token" to "cine-v140"),
+                clockMs = { fakeNowMs }
+            )
+            Thread.sleep(150L)
+            assertEquals("Repeat manifest prewarm within 60s must be debounced", 1, manifestGetHits.get())
+        } finally {
+            server.stop(0)
+        }
+
+        assertEquals(41, BuildConfig.VERSION_CODE)
+        assertEquals("1.41", BuildConfig.VERSION_NAME)
     }
 }

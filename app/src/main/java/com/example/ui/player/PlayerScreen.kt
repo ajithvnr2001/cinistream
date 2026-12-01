@@ -54,10 +54,10 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
@@ -65,10 +65,12 @@ import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChanged
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -81,7 +83,6 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
-import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.PlayerView
 import com.example.data.OfflineDownloadEntity
@@ -109,6 +110,7 @@ import com.example.player.PlaybackProgressState
 import com.example.player.PlayerNetworkStats
 import com.example.player.PlayerPlaybackState
 import com.example.player.VideoDecoderMode
+import com.example.player.VideoResizeEngine
 import com.example.ui.components.rememberIsAndroidTv
 import com.example.ui.components.rememberLocalFilePicker
 import com.example.ui.theme.CinemaAmber
@@ -125,6 +127,8 @@ import kotlin.math.roundToInt
 
 private data class AppliedPlayerViewConfig(
     val aspectRatioMode: AspectRatioMode,
+    val zoomScale: Float,
+    val isInPipMode: Boolean,
     val subtitleAppearance: SubtitleAppearance,
     val isTv: Boolean
 )
@@ -308,6 +312,9 @@ fun PlayerScreen(
     var zoomScale by remember { mutableFloatStateOf(PlayerGestureMath.MIN_ZOOM_SCALE) }
     var isZoomHudVisible by remember { mutableStateOf(false) }
     var zoomHudNonce by remember { mutableIntStateOf(0) }
+    var isAspectHudVisible by remember { mutableStateOf(false) }
+    var aspectHudNonce by remember { mutableIntStateOf(0) }
+    var videoContainerSize by remember { mutableStateOf(IntSize.Zero) }
 
     val currentVolumeState = rememberUpdatedState(playbackState.volumePercent)
     val latestOnSetVolumePercent = rememberUpdatedState(onSetVolumePercent)
@@ -437,6 +444,14 @@ fun PlayerScreen(
             isZoomHudVisible = true
             delay(1150L)
             isZoomHudVisible = false
+        }
+    }
+
+    LaunchedEffect(aspectHudNonce) {
+        if (aspectHudNonce > 0) {
+            isAspectHudVisible = true
+            delay(1800L)
+            isAspectHudVisible = false
         }
     }
 
@@ -630,16 +645,15 @@ fun PlayerScreen(
             }
     ) {
         // Video Surface + Native SubtitleView via Media3 PlayerView (keyed on surfaceResetToken so
-        // HW MediaCodec <-> FFmpeg CPU transitions always mount a fresh Surface without BufferQueue lock)
+        // HW MediaCodec <-> FFmpeg CPU transitions always mount a fresh Surface without BufferQueue lock).
+        // VideoResizeEngine sizes ONLY exo_content_frame so hardware SurfaceView scaling works reliably
+        // on Android TV & Mobile while exo_subtitles remains pinned to MATCH_PARENT in the TV safe area.
         key(playbackState.surfaceResetToken) {
             AndroidView(
                 modifier = Modifier
                     .fillMaxSize()
-                    .graphicsLayer {
-                        val effectiveZoom = if (isInPipMode) PlayerGestureMath.MIN_ZOOM_SCALE else zoomScale
-                        scaleX = effectiveZoom
-                        scaleY = effectiveZoom
-                    }
+                    .clipToBounds()
+                    .onSizeChanged { videoContainerSize = it }
                     .testTag("exoplayer_surface"),
                 factory = { ctx ->
                     PlayerView(ctx).apply {
@@ -647,38 +661,73 @@ fun PlayerScreen(
                         useController = false
                         keepScreenOn = true
                         isFocusable = false
+                        clipChildren = true
+                        clipToPadding = true
                         setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER)
                         setShutterBackgroundColor(AndroidColor.BLACK)
+                        addOnLayoutChangeListener { view, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
+                            val newW = right - left
+                            val newH = bottom - top
+                            val oldW = oldRight - oldLeft
+                            val oldH = oldBottom - oldTop
+                            if ((newW != oldW || newH != oldH) && newW > 0 && newH > 0) {
+                                view.post {
+                                    val pv = view as? PlayerView ?: return@post
+                                    val cfg = pv.tag as? AppliedPlayerViewConfig ?: return@post
+                                    VideoResizeEngine.applyToPlayerView(
+                                        playerView = pv,
+                                        player = pv.player,
+                                        mode = cfg.aspectRatioMode,
+                                        pinchZoomScale = cfg.zoomScale,
+                                        isInPipMode = cfg.isInPipMode
+                                    )
+                                }
+                            }
+                        }
                     }
                 },
                 update = { playerView ->
                     if (playerView.player !== player) {
                         playerView.player = player
                     }
-                    val desiredConfig = AppliedPlayerViewConfig(aspectRatioMode, subtitleAppearance, isTv)
-                    if (playerView.tag != desiredConfig) {
+                    val previousConfig = playerView.tag as? AppliedPlayerViewConfig
+                    val desiredConfig = AppliedPlayerViewConfig(
+                        aspectRatioMode = aspectRatioMode,
+                        zoomScale = zoomScale,
+                        isInPipMode = isInPipMode,
+                        subtitleAppearance = subtitleAppearance,
+                        isTv = isTv
+                    )
+                    if (previousConfig != desiredConfig) {
                         playerView.tag = desiredConfig
-                        playerView.resizeMode = when (aspectRatioMode) {
-                            AspectRatioMode.FIT -> AspectRatioFrameLayout.RESIZE_MODE_FIT
-                            AspectRatioMode.FILL -> AspectRatioFrameLayout.RESIZE_MODE_FILL
-                            AspectRatioMode.ZOOM -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
-                        }
-                        playerView.subtitleView?.let { subView ->
-                            subView.setApplyEmbeddedStyles(false)
-                            subView.setApplyEmbeddedFontSizes(false)
-                            val tvBoost = if (isTv) 1.35f else 1.0f
-                            subView.setFixedTextSize(TypedValue.COMPLEX_UNIT_SP, subtitleAppearance.textSize.sp * tvBoost)
-                            subView.setStyle(
-                                CaptionStyleCompat(
-                                    subtitleAppearance.colorPreset.argb,
-                                    subtitleAppearance.bgPreset.argb,
-                                    AndroidColor.TRANSPARENT,
-                                    CaptionStyleCompat.EDGE_TYPE_DROP_SHADOW,
-                                    AndroidColor.BLACK,
-                                    Typeface.SANS_SERIF
+                        VideoResizeEngine.applyToPlayerView(
+                            playerView = playerView,
+                            player = player,
+                            mode = aspectRatioMode,
+                            pinchZoomScale = zoomScale,
+                            isInPipMode = isInPipMode
+                        )
+                        val subtitleChanged = previousConfig == null ||
+                            previousConfig.subtitleAppearance != subtitleAppearance ||
+                            previousConfig.isTv != isTv
+                        if (subtitleChanged) {
+                            playerView.subtitleView?.let { subView ->
+                                subView.setApplyEmbeddedStyles(false)
+                                subView.setApplyEmbeddedFontSizes(false)
+                                val tvBoost = if (isTv) 1.35f else 1.0f
+                                subView.setFixedTextSize(TypedValue.COMPLEX_UNIT_SP, subtitleAppearance.textSize.sp * tvBoost)
+                                subView.setStyle(
+                                    CaptionStyleCompat(
+                                        subtitleAppearance.colorPreset.argb,
+                                        subtitleAppearance.bgPreset.argb,
+                                        AndroidColor.TRANSPARENT,
+                                        CaptionStyleCompat.EDGE_TYPE_DROP_SHADOW,
+                                        AndroidColor.BLACK,
+                                        Typeface.SANS_SERIF
+                                    )
                                 )
-                            )
-                            subView.setBottomPaddingFraction(if (isTv) 0.10f else 0.08f)
+                                subView.setBottomPaddingFraction(if (isTv) 0.10f else 0.08f)
+                            }
                         }
                     }
                 },
@@ -897,6 +946,27 @@ fun PlayerScreen(
             modifier = Modifier.align(Alignment.Center)
         ) {
             ZoomHudBadge(zoomScale = zoomScale)
+        }
+
+        // Aspect Ratio / Cinema Zoom Feedback Badge (TV & Mobile)
+        AnimatedVisibility(
+            visible = isAspectHudVisible && !isZoomHudVisible && !isInPipMode,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier.align(Alignment.Center)
+        ) {
+            val videoSize = runCatching { player.videoSize }.getOrNull()
+            val hudSubtitle = VideoResizeEngine.buildHudFeedbackSubtitle(
+                mode = aspectRatioMode,
+                videoWidth = videoSize?.width ?: 0,
+                videoHeight = videoSize?.height ?: 0,
+                containerWidth = videoContainerSize.width,
+                containerHeight = videoContainerSize.height
+            )
+            AspectRatioHudBadge(
+                modeLabel = aspectRatioMode.label,
+                subtitle = hudSubtitle
+            )
         }
 
         // Vertical 0–200% Sound Booster HUD (left side so right thumb doesn't occlude it)
@@ -1204,7 +1274,9 @@ fun PlayerScreen(
                             interactionNonce++
                         },
                         onCycleAspectRatio = {
+                            zoomScale = PlayerGestureMath.MIN_ZOOM_SCALE
                             onCycleAspectRatio()
+                            aspectHudNonce++
                             interactionNonce++
                         },
                         onToggleOrientation = {

@@ -508,3 +508,40 @@ fun ZoomHudBadge(
         }
     }
 }
+
+/**
+ * Smoked-glass center HUD badge shown briefly whenever the user cycles Aspect Ratio / Zoom mode
+ * on Android TV or Mobile (e.g., Fit, Crop, Cinema 1.33×, Stretch, 16:9, 4:3).
+ */
+@Composable
+fun AspectRatioHudBadge(
+    modeLabel: String,
+    subtitle: String,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        modifier = modifier.testTag("aspect_ratio_hud_badge"),
+        shape = RoundedCornerShape(22.dp),
+        color = Color.Black.copy(alpha = 0.82f),
+        border = BorderStroke(1.dp, CinemaAmber.copy(alpha = 0.65f))
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 20.dp, vertical = 11.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            Text(
+                text = modeLabel,
+                fontWeight = FontWeight.Bold,
+                style = MaterialTheme.typography.titleMedium,
+                color = CinemaAmber
+            )
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.labelMedium,
+                color = Color.White.copy(alpha = 0.88f)
+            )
+        }
+    }
+}
+

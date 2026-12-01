@@ -1,6 +1,6 @@
-# Playlists, Collections, External Audio, Live TV EPG, WebDAV & Hybrid CDN Guide (v1.39)
+# Playlists, Collections, External Audio, Live TV EPG, WebDAV & Hybrid CDN Guide (v1.41)
 
-CineStream v1.39 supports **Multi-JSON Movie, Movie Collection (Franchise) & Multi-Season Series catalogs**, **automatic JSON-defined External Audio URLs** (`eg-playlist-v3.json`, both online and bundled into mobile offline downloads across `.mp3`, `.ac3`, `.flac`, `.wav`, `.m4a`, and `.m3u8`), **M3U / M3U8 Live TV + XMLTV EPG guides**, **Multi-Account Cloud/LAN WebDAV (TorBox, Nextcloud, NAS) & Jellyfin streaming**, **Phone-to-TV Web Remote (including `load_audio`) & Local Wi-Fi Sync**, automatic **per-movie & catalog IMDb metadata enrichment**, and a **5-Layer Hybrid In-App CDN & Transport Acceleration Engine**.
+CineStream v1.41 supports **Multi-JSON Movie, Movie Collection (Franchise) & Multi-Season Series catalogs**, **automatic JSON-defined External Audio URLs** (`eg-playlist-v3.json`, both online with isolated `4 MB` HLS audio prefetching and bundled into mobile offline downloads across `.mp3`, `.ac3`, `.flac`, `.wav`, `.m4a`, and `.m3u8`), **Up-Next & Next-Film manifest pre-warming**, **6-mode Android TV & Mobile Video Resize / Cinema 1.33× Zoom (`VideoResizeEngine`)**, **M3U / M3U8 Live TV + XMLTV EPG guides**, **Multi-Account Cloud/LAN WebDAV (TorBox, Nextcloud, NAS) & Jellyfin streaming** (including extensionless signed-CDN progressive `206 Range` acceleration), **Phone-to-TV Web Remote (including `load_audio`) & Local Wi-Fi Sync**, automatic **per-movie & catalog IMDb metadata enrichment**, and a **5-Layer Hybrid In-App CDN & Transport Acceleration Engine**.
 
 ---
 

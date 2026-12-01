@@ -1,17 +1,20 @@
-# Testing & Troubleshooting Playbook (v1.39)
+# Testing & Troubleshooting Playbook (v1.41)
 
-This document covers CineStream v1.39's **150-test automated JVM & Robolectric test suite (22 suites)**, how to read every indicator in **Stats for Nerds**, and actionable troubleshooting playbooks.
+This document covers CineStream v1.41's **160-test automated JVM & Robolectric test suite (23 suites)**, how to read every indicator in **Stats for Nerds**, and actionable troubleshooting playbooks.
 
 ---
 
-## 1. Automated Test Suite (150 Tests Across 22 Suites)
+## 1. Automated Test Suite (160 Tests Across 23 Suites)
 
-CineStream uses **JUnit 4**, **Robolectric (`4.16.1`)**, and **Jetpack Compose UI Test (`createComposeRule`)** so pure engines, HTTP/API flows, Room/DataStore logic, offline downloads, external audio pipelines, and Compose UI/TV focus interactions verify rapidly on the JVM without an emulator.
+CineStream uses **JUnit 4**, **Robolectric (`4.16.1`)**, and **Jetpack Compose UI Test (`createComposeRule`)** so pure engines, HTTP/API flows, Room/DataStore logic, offline downloads, external audio pipelines, `VideoResizeEngine` surface layout math, and Compose UI/TV focus interactions verify rapidly on the JVM without an emulator.
 
 ### Running Tests
 ```bash
-# Run all 150 unit & Robolectric UI tests
+# Run all 160 unit & Robolectric UI tests across 23 suites
 gradle :app:testDebugUnitTest
+
+# Run Android TV & Mobile VideoResizeEngine, Cinema 1.33x Zoom, PlayerView exo_content_frame & HUD tests (6 tests)
+gradle :app:testDebugUnitTest --tests "com.example.VideoResizeEngineTest"
 
 # Run External Audio URLs, Unbounded ±60 min Sync, JSON Playlist Auto-Audio & Web Remote tests (10 tests)
 gradle :app:testDebugUnitTest --tests "com.example.ExternalAudioUrlSyncTest"
@@ -55,9 +58,10 @@ gradle :app:testDebugUnitTest --tests "com.example.PrivateDnsAndNordVpnTest"
 | `CineStreamV24FeaturesTest.kt` | 15 | `QrCodeMatrixGenerator`, `LocalWebRemoteServer` (PIN auth, push, `/api/sync`), `DeviceSyncCodec` (credential exclusion), `SleepTimer`, `SecondarySubtitleEngine`, `XmltvEpgParser` (`.xml` + `.xml.gz`), `OfflineDownloadManager` basics, `LocalNetworkClient` (WebDAV/Jellyfin), `GlobalSearchEngine`, and Compose UI tests for overlays & sheets. |
 | `PrivateDnsAndNordVpnTest.kt` | 14 | `DohDnsClient` (`1.1.1.1`/`8.8.8.8`), `FastDnsResolver` DoH routing, `CredentialVault` Keystore encryption, `NordVpnApiClient` key exchange + 118+ country/city search, `NordLynxEngine` WireGuard config builder, `NetworkPrivacySheet` UI & compact 360dp zero-overlap layout. |
 | `CineStreamV23FeaturesTest.kt` | 11 | `FrameDropAnalyzer` (Healthy / Seek Burst / Stream PTS / SW CPU Load), `MediaCodecQueueingPolicy`, `ContinueWatchingHelper`, `DelayAudioProcessor` PCM ring buffer, `SmartVpnFailoverCoordinator`, and `ContinueWatchingRow` UI. |
-| `AudioBoostAndOptimizationTest.kt` | 11 | `AudioBoostMath` (0–200% / +20 dB), heap-capped `LoadControl`, `largeHeap`, HTTP/2 pool, `FastDnsResolver`, `FastStreamingLoadErrorHandlingPolicy`, `MediaEdgeCache` TV RAM-Direct, `ParallelPrefetchEngine` (HLS live handoff, audio lane, byte-range), `QuicThroughputWatchdog`, and `TracksSheet` UI. |
+| `AudioBoostAndOptimizationTest.kt` | 15 | `AudioBoostMath` (0–200% / +20 dB), heap-capped `LoadControl` (`1.25s` TTFF / `3.5s` rebuffer), `largeHeap`, HTTP/2 pool, `FastDnsResolver`, `FastStreamingLoadErrorHandlingPolicy`, `MediaEdgeCache` TV RAM-Direct, `ParallelPrefetchEngine` (resume-aware `#EXTINF` HLS jump, `#EXT-X-MAP`/`#EXT-X-KEY` warm-up, zero-wait chunk 0 streaming + lazy `256 KB` `206 Range` lookahead, extensionless signed-CDN detection, isolated `4 MB` external audio HLS config), `StreamingNetworkEngine.prewarmMediaManifest()` debounce, `QuicThroughputWatchdog`, and `TracksSheet` UI. |
 | `JsonPlaylistAndImdbTest.kt` | 11 | Unified Movie + Series JSON parsing, flat episodes, header inheritance, `CdnMirrorResolver` swaps & cache rules, `ImdbMetadataClient`, `SeriesDetailSheet`, `JsonPlaylistSheet`, and `TracksSheet` CDN controls. |
-| `ExternalAudioUrlSyncTest.kt` | 10 | `ExternalAudioMediaSource` (`AudioOnlyFilteringMediaSource` + `ExternalAudioSyncMediaSource` track stripping & timeline-safe PTS shifting), `AudioDelayMath` unbounded `±60 min` parsing (`ms`/`s`/`m`/`mm:ss`), `PlaylistAudioResolver` (`default: true` / implicit first / all `default: false` / deduplication / `delayMs` clamping), `JsonPlaylistParser` array/object/shorthand `audios` parsing on Movies, Collections & Series (including `eg-playlist-v3.json`), `LocalWebRemoteServer` `load_audio`, `TracksSheet` external audio URL composer + sync UI, and `BuildConfig` v1.39. |
+| `ExternalAudioUrlSyncTest.kt` | 10 | `ExternalAudioMediaSource` (`AudioOnlyFilteringMediaSource` + `ExternalAudioSyncMediaSource` track stripping & timeline-safe PTS shifting), `AudioDelayMath` unbounded `±60 min` parsing (`ms`/`s`/`m`/`mm:ss`), `PlaylistAudioResolver` (`default: true` / implicit first / all `default: false` / deduplication / `delayMs` clamping), `JsonPlaylistParser` array/object/shorthand `audios` parsing on Movies, Collections & Series (including `eg-playlist-v3.json`), `LocalWebRemoteServer` `load_audio`, `TracksSheet` external audio URL composer + sync UI, and `BuildConfig` v1.41. |
+| `VideoResizeEngineTest.kt` | 6 | `VideoResizeEngine` 6-mode layout calculations on 16:9 Android TV (`1920×1080`) & 20:9 Mobile (`2400×1080`), Cinema 1.33× zoom (`2554×1436`), forced 16:9 & 4:3 (`1440×1080`) pixel boxes, PiP `FIT`/`MATCH_PARENT` override, smart TV HUD hint (`Matches screen · press again for Cinema 1.33×`), real Robolectric `PlayerView` verifying `exo_content_frame` resizes while `subtitleView` remains unclipped, Compose `AspectRatioHudBadge` & 6-mode cycle UI, and `BuildConfig` v1.41. |
 | `DecoderFallbackTest.kt` | 6 | Qualcomm HEVC detection, `.low_latency` exclusion, `SmartMediaCodecSelector` FFmpeg delegation, H.264/lower-res track fallback, `PlayerErrorCard` actions, and `PlayerStatsCard` decoder telemetry. |
 | `MultiAccountWebDavTest.kt` | 6 | Room v4 multi-account persistence on identical WebDAV URLs (`upsert`/`update`/`deleteById`), strict HTTP(S) normalization, byte-for-byte special-character UTF-8 Basic Auth, bracket/space href encoding, live local `HttpServer` `PROPFIND` `301` redirect + cross-origin `302` `Authorization` stripping + sibling `.srt` discovery + `testConnection()`, and `LocalNetworkSheet` TorBox preset / edit / quick switcher UI. |
 | `HlsSubtitleTranscodingTest.kt` | 6 | `SubtitleMediaSourceBuilder` `ProgressiveMediaSource` + `SubtitleExtractor` wrapping for SRT/VTT/ASS/TTML, CEA-608 fallback, `application/x-media3-cues` cue sample verification, local sidecar file merging, and `formatSubtitleCodecLabel()`. |
@@ -73,7 +77,7 @@ gradle :app:testDebugUnitTest --tests "com.example.PrivateDnsAndNordVpnTest"
 | `FocusHighlightRobolectricTest.kt` | 2 | Android TV `tvFocusHighlight` focus ring and scale behavior. |
 | `ExampleRobolectricTest.kt` | 1 | App name resource verification (`CineStream`). |
 | `ExampleUnitTest.kt` | 1 | Baseline JVM sanity check. |
-| **Total** | **150** | **100% passing on local JVM (`gradle :app:testDebugUnitTest`).** |
+| **Total** | **160** | **100% passing on local JVM (`gradle :app:testDebugUnitTest`).** |
 
 ---
 
@@ -138,4 +142,9 @@ Toggle **Stats for Nerds** from **Tracks → Stats for Nerds** during playback (
 
 ### 10. Phone-to-TV Web Remote Cannot Connect
 - Confirm both phone and Android TV are on the same local Wi-Fi subnet (disable AP/client isolation on guest routers), scan the QR code or type the displayed `http://<lan-ip>:<port>` URL, and enter the current 6-digit session PIN.
+
+### 11. Black Bars on Android TV Movies or Stretched/Squished Video (v1.41)
+- **Top & Bottom Black Bars on a 16:9 TV:** Many 2.39:1 widescreen movies are encoded inside a `1920×1080` or `3840×2160` 16:9 frame with hardcoded black bars, so **`Crop`** matches the 16:9 frame. Press the **Resize / Aspect** pill once more to select **`Cinema`** (`1.33×` hardware-safe `exo_content_frame` zoom), which fills the entire TV screen while keeping subtitles unclipped inside the bottom TV safe area.
+- **Mis-Flagged Anamorphic / Classic 4:3 Broadcasts:** Keep cycling the **Resize / Aspect** pill (`Fit → Crop → Cinema → Stretch → 16:9 → 4:3`) to force exact centered `16:9` or `4:3` geometry without Media3 reverting it on video size callbacks.
+
 

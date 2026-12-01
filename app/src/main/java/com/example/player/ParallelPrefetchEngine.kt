@@ -59,6 +59,16 @@ data class ParallelPrefetchConfig(
                 )
             }
         }
+        fun forExternalAudio(): ParallelPrefetchConfig {
+            return ParallelPrefetchConfig(
+                hlsPrefetchAheadCount = 2,
+                hlsMaxCacheBytes = 4 * 1024 * 1024,          // 4 MB hard RAM cap for external audio
+                hlsMaxSingleSegmentBytes = 2 * 1024 * 1024,  // 2 MB single audio segment cap
+                progressiveChunkBytes = 512 * 1024,
+                progressiveLookaheadChunks = 1,
+                workerThreads = 1
+            )
+        }
     }
 }
 
@@ -89,31 +99,112 @@ data class PrefetchStatsSnapshot(
  */
 class HlsSegmentIndex {
 
+    data class ParsedMediaPlaylist(
+        val segments: List<String>,
+        val cumulativeStartMs: LongArray,
+        val initSegmentUrls: List<String>,
+        val keyUrls: List<String>
+    )
+
     companion object {
         private const val MAX_PLAYLISTS = 8
         private const val MAX_SEGMENTS_PER_PLAYLIST = 12_000
+        private const val MIN_OCTET_STREAM_VIDEO_BYTES = 8L * 1024L * 1024L
+        private val URI_ATTR_REGEX = Regex("""URI="([^"]+)"""", RegexOption.IGNORE_CASE)
+        private val EXTINF_DURATION_REGEX = Regex("""^#EXTINF:([0-9]+(?:\.[0-9]+)?)""", RegexOption.IGNORE_CASE)
+        private val QUERY_VIDEO_EXT_REGEX = Regex("""\.(mp4|mkv|webm|mov|m4v|avi|flv)(?:[&#]|$)""", RegexOption.IGNORE_CASE)
+
+        /**
+         * Parses an HLS media playlist into resolved segment URLs, cumulative `#EXTINF` start
+         * timestamps (for resume-aware prefetching), `#EXT-X-MAP` fMP4 init segment URLs, and
+         * `#EXT-X-KEY` AES-128 key URLs.
+         */
+        fun parseMediaPlaylistDetailed(playlistUrl: String, content: String): ParsedMediaPlaylist {
+            val empty = ParsedMediaPlaylist(emptyList(), LongArray(0), emptyList(), emptyList())
+            if (content.isBlank()) return empty
+            if (content.contains("#EXT-X-STREAM-INF", ignoreCase = true)) return empty
+            if (content.contains("#EXT-X-BYTERANGE", ignoreCase = true)) return empty
+
+            val baseUri = runCatching { URI(playlistUrl) }.getOrNull() ?: return empty
+            val segments = ArrayList<String>(128)
+            val startTimesMs = ArrayList<Long>(128)
+            val initUrls = LinkedHashSet<String>()
+            val keyUrls = LinkedHashSet<String>()
+            var cumulativeMs = 0L
+            var pendingDurationMs = 0L
+
+            for (rawLine in content.lineSequence()) {
+                val line = rawLine.trim()
+                if (line.isEmpty()) continue
+                if (line.startsWith("#")) {
+                    when {
+                        line.startsWith("#EXTINF:", ignoreCase = true) -> {
+                            val sec = EXTINF_DURATION_REGEX.find(line)?.groupValues?.getOrNull(1)?.toDoubleOrNull()
+                            pendingDurationMs = if (sec != null && sec > 0.0) (sec * 1000.0).toLong() else 0L
+                        }
+                        line.startsWith("#EXT-X-MAP:", ignoreCase = true) -> {
+                            val attrUri = URI_ATTR_REGEX.find(line)?.groupValues?.getOrNull(1)
+                            if (!attrUri.isNullOrBlank()) {
+                                resolveUrl(baseUri, attrUri)?.let { initUrls.add(it) }
+                            }
+                        }
+                        line.startsWith("#EXT-X-KEY:", ignoreCase = true) -> {
+                            if (!line.contains("METHOD=NONE", ignoreCase = true)) {
+                                val attrUri = URI_ATTR_REGEX.find(line)?.groupValues?.getOrNull(1)
+                                if (!attrUri.isNullOrBlank()) {
+                                    resolveUrl(baseUri, attrUri)?.let { keyUrls.add(it) }
+                                }
+                            }
+                        }
+                    }
+                    continue
+                }
+                val resolved = resolveUrl(baseUri, line) ?: continue
+                segments.add(resolved)
+                startTimesMs.add(cumulativeMs)
+                cumulativeMs += pendingDurationMs
+                pendingDurationMs = 0L
+                if (segments.size >= MAX_SEGMENTS_PER_PLAYLIST) break
+            }
+
+            val startArray = LongArray(startTimesMs.size) { i -> startTimesMs[i] }
+            return ParsedMediaPlaylist(
+                segments = segments,
+                cumulativeStartMs = startArray,
+                initSegmentUrls = initUrls.toList(),
+                keyUrls = keyUrls.toList()
+            )
+        }
 
         /**
          * Parses an HLS media playlist into resolved absolute segment URLs.
          * Returns an empty list for master playlists or `#EXT-X-BYTERANGE` playlists.
          */
         fun parseMediaPlaylist(playlistUrl: String, content: String): List<String> {
-            if (content.isBlank()) return emptyList()
-            if (content.contains("#EXT-X-STREAM-INF", ignoreCase = true)) return emptyList()
-            if (content.contains("#EXT-X-BYTERANGE", ignoreCase = true)) return emptyList()
+            return parseMediaPlaylistDetailed(playlistUrl, content).segments
+        }
 
-            val baseUri = runCatching { URI(playlistUrl) }.getOrNull() ?: return emptyList()
-            val segments = ArrayList<String>(128)
-            val lines = content.lineSequence()
-
-            for (rawLine in lines) {
-                val line = rawLine.trim()
-                if (line.isEmpty() || line.startsWith("#")) continue
-                val resolved = resolveUrl(baseUri, line) ?: continue
-                segments.add(resolved)
-                if (segments.size >= MAX_SEGMENTS_PER_PLAYLIST) break
+        /**
+         * Binary-searches cumulative `#EXTINF` timestamps to locate the exact HLS segment index
+         * corresponding to a resume timestamp [targetPositionMs].
+         */
+        fun findSegmentIndexForPositionMs(cumulativeStartMs: LongArray, targetPositionMs: Long): Int {
+            if (cumulativeStartMs.isEmpty() || targetPositionMs <= 0L) return 0
+            // If playlist omitted #EXTINF durations, all timestamps are 0 -> fall back to segment 0
+            if (cumulativeStartMs.last() <= 0L) return 0
+            var low = 0
+            var high = cumulativeStartMs.lastIndex
+            var best = 0
+            while (low <= high) {
+                val mid = (low + high) ushr 1
+                if (cumulativeStartMs[mid] <= targetPositionMs) {
+                    best = mid
+                    low = mid + 1
+                } else {
+                    high = mid - 1
+                }
             }
-            return segments
+            return best
         }
 
         fun resolveUrl(baseUri: URI, relativeOrAbsolute: String): String? {
@@ -159,34 +250,92 @@ class HlsSegmentIndex {
             val scheme = uri.scheme?.lowercase(Locale.ROOT) ?: return false
             if (scheme != "http" && scheme != "https") return false
             val path = uri.path?.lowercase(Locale.ROOT).orEmpty()
-            return path.endsWith(".mp4") ||
+            if (path.endsWith(".mp4") ||
                 path.endsWith(".mkv") ||
                 path.endsWith(".webm") ||
                 path.endsWith(".mov") ||
+                path.endsWith(".m4v") ||
                 path.endsWith(".avi") ||
                 path.endsWith(".flv")
+            ) {
+                return true
+            }
+            val query = uri.query
+            return !query.isNullOrBlank() && QUERY_VIDEO_EXT_REGEX.containsMatchIn(query)
+        }
+
+        /**
+         * Detects extensionless/signed CDN progressive videos (e.g., TorBox, WebDAV redirects,
+         * R2/S3 presigned URLs) via response headers so they also get parallel 206 Range lookahead.
+         */
+        fun isLikelyProgressiveVideoResponse(
+            headers: Map<String, List<String>>,
+            contentLength: Long,
+            minChunkBytes: Long
+        ): Boolean {
+            if (contentLength != C.LENGTH_UNSET.toLong() && contentLength <= minChunkBytes) return false
+            val acceptRanges = headers.entries.firstOrNull { (k, _) ->
+                k.equals("Accept-Ranges", ignoreCase = true)
+            }?.value?.any { it.contains("bytes", ignoreCase = true) } == true
+            val hasContentRange = headers.entries.any { (k, _) ->
+                k.equals("Content-Range", ignoreCase = true)
+            }
+            if (!acceptRanges && !hasContentRange) return false
+
+            val contentTypes = headers.entries.firstOrNull { (k, _) ->
+                k.equals("Content-Type", ignoreCase = true)
+            }?.value.orEmpty()
+            if (contentTypes.any { ct ->
+                    ct.contains("mpegurl", ignoreCase = true) ||
+                        ct.contains("dash+xml", ignoreCase = true) ||
+                        ct.startsWith("text/", ignoreCase = true) ||
+                        ct.startsWith("image/", ignoreCase = true) ||
+                        ct.contains("json", ignoreCase = true)
+                }
+            ) {
+                return false
+            }
+            if (contentTypes.any { it.startsWith("video/", ignoreCase = true) }) {
+                return true
+            }
+            // Signed storage CDNs often serve MKV/MP4 as application/octet-stream
+            val isOctetStream = contentTypes.any { it.contains("octet-stream", ignoreCase = true) }
+            return isOctetStream && contentLength >= MIN_OCTET_STREAM_VIDEO_BYTES
         }
     }
 
     private data class SegmentPos(
         val playlistKey: String,
         val index: Int,
-        val isAudio: Boolean
+        val isAudio: Boolean,
+        val isAuxiliary: Boolean = false
     )
 
     private val lock = Any()
     private val playlists = LinkedHashMap<String, List<String>>()
+    private val playlistAuxUrls = HashMap<String, List<String>>()
     private val urlIndex = HashMap<String, SegmentPos>()
 
     /**
-     * Indexes a parsed HLS media playlist and returns the first [initialPrefetchCount] segment URLs
-     * so cold-cache playback can immediately warm the first segments in parallel.
+     * Indexes a parsed HLS media playlist (including `#EXT-X-MAP` init segments & `#EXT-X-KEY`
+     * encryption keys) and returns the initial URLs to prefetch:
+     * - Prepends `#EXT-X-MAP` init segments and `#EXT-X-KEY` URLs for 0 ms fMP4/CMAF cold start.
+     * - When [targetStartPositionMs] > 0 (e.g., Continue Watching resume), jumps directly to the
+     *   exact segment matching [targetStartPositionMs] via `#EXTINF` timestamps instead of wasting
+     *   bandwidth on segments 0..N.
      */
-    fun indexPlaylist(playlistUrl: String, content: String, initialPrefetchCount: Int = 2): List<String> {
-        val segments = parseMediaPlaylist(playlistUrl, content)
+    fun indexPlaylist(
+        playlistUrl: String,
+        content: String,
+        initialPrefetchCount: Int = 2,
+        targetStartPositionMs: Long = 0L
+    ): List<String> {
+        val parsed = parseMediaPlaylistDetailed(playlistUrl, content)
+        val segments = parsed.segments
         if (segments.isEmpty()) return emptyList()
         val playlistIsAudio = isLikelyAudioUrl(playlistUrl) ||
             segments.firstOrNull()?.let { isLikelyAudioUrl(it) } == true
+        val auxUrls = (parsed.initSegmentUrls + parsed.keyUrls).distinct()
 
         synchronized(lock) {
             if (playlists.size >= MAX_PLAYLISTS && !playlists.containsKey(playlistUrl)) {
@@ -197,14 +346,34 @@ class HlsSegmentIndex {
                             urlIndex.remove(oldUrl)
                         }
                     }
+                    playlistAuxUrls.remove(oldestKey)?.forEach { oldAux ->
+                        if (urlIndex[oldAux]?.playlistKey == oldestKey) {
+                            urlIndex.remove(oldAux)
+                        }
+                    }
                 }
             }
             playlists[playlistUrl] = segments
+            playlistAuxUrls[playlistUrl] = auxUrls
+            auxUrls.forEach { auxUrl ->
+                urlIndex[auxUrl] = SegmentPos(
+                    playlistKey = playlistUrl,
+                    index = -1,
+                    isAudio = playlistIsAudio,
+                    isAuxiliary = true
+                )
+            }
             segments.forEachIndexed { idx, segUrl ->
                 urlIndex[segUrl] = SegmentPos(playlistUrl, idx, playlistIsAudio || isLikelyAudioUrl(segUrl))
             }
         }
-        return segments.take(initialPrefetchCount.coerceAtLeast(0))
+
+        val count = initialPrefetchCount.coerceAtLeast(0)
+        if (count == 0) return emptyList()
+        val startIdx = findSegmentIndexForPositionMs(parsed.cumulativeStartMs, targetStartPositionMs)
+        val endIdx = (startIdx + count).coerceAtMost(segments.size)
+        val targetSegments = segments.subList(startIdx, endIdx).toList()
+        return if (auxUrls.isEmpty()) targetSegments else (auxUrls + targetSegments).distinct()
     }
 
     fun isIndexedSegment(url: String): Boolean = synchronized(lock) { urlIndex.containsKey(url) }
@@ -217,6 +386,7 @@ class HlsSegmentIndex {
         if (count <= 0) return emptyList()
         synchronized(lock) {
             val pos = urlIndex[currentUrl] ?: return emptyList()
+            if (pos.isAuxiliary) return emptyList()
             val list = playlists[pos.playlistKey] ?: return emptyList()
             val start = pos.index + 1
             if (start >= list.size) return emptyList()
@@ -234,6 +404,7 @@ class HlsSegmentIndex {
         synchronized(lock) {
             val cur = urlIndex[currentUrl] ?: return false
             val cand = urlIndex[candidateUrl] ?: return false
+            if (cur.isAuxiliary || cand.isAuxiliary) return false
             if (cur.playlistKey != cand.playlistKey) return false
             return cand.index < cur.index || cand.index > cur.index + windowSize
         }
@@ -242,6 +413,7 @@ class HlsSegmentIndex {
     fun clear() {
         synchronized(lock) {
             playlists.clear()
+            playlistAuxUrls.clear()
             urlIndex.clear()
         }
     }
@@ -594,6 +766,9 @@ class ParallelHlsPrefetchManager(
 
     // Non-range progressive hosts discovered during playback (never retried with range prefetch)
     private val nonRangeProgressiveUrls = ConcurrentHashMap.newKeySet<String>()
+    // Extensionless/signed CDN URLs confirmed via response headers to be range-capable video streams
+    private val confirmedRangeProgressiveUrls = ConcurrentHashMap.newKeySet<String>()
+    @Volatile private var targetStartPositionMs: Long = 0L
 
     // Telemetry counters
     private val cacheHits = AtomicLong(0L)
@@ -601,6 +776,10 @@ class ParallelHlsPrefetchManager(
 
     @Volatile
     var enabled: Boolean = true
+
+    fun setTargetStartPositionMs(positionMs: Long) {
+        targetStartPositionMs = positionMs.coerceAtLeast(0L)
+    }
 
     fun setLowBufferMode(isLowBuffer: Boolean) {
         lowBufferMode = isLowBuffer
@@ -633,7 +812,8 @@ class ParallelHlsPrefetchManager(
         val initialSegments = segmentIndex.indexPlaylist(
             playlistUrl = playlistUrl,
             content = content,
-            initialPrefetchCount = initialCount
+            initialPrefetchCount = initialCount,
+            targetStartPositionMs = targetStartPositionMs
         )
         if (initialSegments.isNotEmpty()) {
             scheduleUrls(initialSegments)
@@ -646,12 +826,22 @@ class ParallelHlsPrefetchManager(
 
     fun isProgressiveRangeEligible(uri: Uri?): Boolean {
         if (!enabled || uri == null) return false
-        if (!HlsSegmentIndex.isProgressiveVideoUrl(uri)) return false
-        return !nonRangeProgressiveUrls.contains(uri.toString())
+        val urlStr = uri.toString()
+        if (nonRangeProgressiveUrls.contains(urlStr)) return false
+        return HlsSegmentIndex.isProgressiveVideoUrl(uri) || confirmedRangeProgressiveUrls.contains(urlStr)
     }
 
     fun markNonRangeProgressiveUrl(url: String) {
         nonRangeProgressiveUrls.add(url)
+        confirmedRangeProgressiveUrls.remove(url)
+    }
+
+    fun markConfirmedRangeProgressiveUrl(url: String) {
+        if (nonRangeProgressiveUrls.contains(url)) return
+        if (confirmedRangeProgressiveUrls.size >= 64) {
+            confirmedRangeProgressiveUrls.clear()
+        }
+        confirmedRangeProgressiveUrls.add(url)
     }
 
     /**
@@ -959,6 +1149,8 @@ class ParallelHlsPrefetchManager(
         }
         segmentIndex.clear()
         nonRangeProgressiveUrls.clear()
+        confirmedRangeProgressiveUrls.clear()
+        targetStartPositionMs = 0L
         activeForegroundVideoLoads.set(0)
         lowBufferMode = false
         cpuThrottleMode = false
@@ -1023,6 +1215,9 @@ private class ParallelPrefetchDataSource(
 
     companion object {
         private const val MAX_TEE_MANIFEST_BYTES = 2 * 1024 * 1024
+        // Trigger background 206 lookahead only after 256 KB sequential read so 32-64 KB MP4 moov /
+        // MKV Cues container probes complete at 0 ms without wasting background range requests.
+        private const val PROGRESSIVE_LOOKAHEAD_TRIGGER_BYTES = 256L * 1024L
         private val CONTENT_RANGE_TOTAL_REGEX = Regex("bytes\\s+\\d+-\\d+/(\\d+)", RegexOption.IGNORE_CASE)
     }
 
@@ -1055,11 +1250,15 @@ private class ParallelPrefetchDataSource(
     private var streamingEntry: StreamingPrefetchEntry? = null
     private var streamingRemainingLimit: Long = C.LENGTH_UNSET.toLong()
 
-    // Progressive parallel range state
+    // Progressive parallel range state (zero-wait streaming chunk 0 + lazy parallel lookahead)
     private var progressiveUri: Uri? = null
     private var progressiveTotalSize: Long = C.LENGTH_UNSET.toLong()
     private var progressiveCurrentOffset: Long = 0L
     private var progressiveEndExclusive: Long = Long.MAX_VALUE
+    private var streamingFirstChunkActive: Boolean = false
+    private var progressiveFirstChunkBytesRead: Long = 0L
+    private var progressiveFirstChunkEndExclusive: Long = 0L
+    private var progressiveLookaheadStarted: Boolean = false
     private var currentChunkBytes: ByteArray? = null
     private var currentChunkOffset: Int = 0
     private var nextChunkStartOffset: Long = 0L
@@ -1190,6 +1389,22 @@ private class ParallelPrefetchDataSource(
             manifestOverflowed = false
         } else {
             mode = Mode.DIRECT_UPSTREAM
+            // Learn extensionless/signed CDN progressive videos (TorBox, WebDAV redirects, R2/S3)
+            // so seeks and subsequent opens automatically accelerate via parallel 206 Range chunks.
+            val reqUri = dataSpec.uri
+            if (manager.enabled &&
+                (reqUri.scheme.equals("http", ignoreCase = true) || reqUri.scheme.equals("https", ignoreCase = true)) &&
+                !HlsSegmentIndex.isManifestUrl(reqUri) &&
+                !manager.isIndexedSegment(reqUri.toString()) &&
+                HlsSegmentIndex.isLikelyProgressiveVideoResponse(
+                    headers = responseHeaders,
+                    contentLength = len,
+                    minChunkBytes = manager.config.progressiveChunkBytes.toLong()
+                )
+            ) {
+                manager.markConfirmedRangeProgressiveUrl(reqUri.toString())
+                resolvedUri?.toString()?.let { manager.markConfirmedRangeProgressiveUrl(it) }
+            }
         }
         return len
     }
@@ -1224,41 +1439,40 @@ private class ParallelPrefetchDataSource(
                 return null
             }
 
-            val firstOut = ByteArrayOutputStream(
-                openedLen.takeIf { it > 0L }?.toInt()?.coerceAtMost(256 * 1024) ?: (256 * 1024)
-            )
-            val tmp = ByteArray(32 * 1024)
-            while (true) {
-                val r = upstream.read(tmp, 0, tmp.size)
-                if (r == C.RESULT_END_OF_INPUT || r < 0) break
-                firstOut.write(tmp, 0, r)
-            }
             val finalUri = upstream.uri ?: uri
-            runCatching { upstream.close() }
-
-            val firstBytes = firstOut.toByteArray()
-            if (firstBytes.isEmpty()) {
-                return null
-            }
-
             val requestedEnd = if (dataSpec.length == C.LENGTH_UNSET.toLong()) {
                 totalSize
             } else {
                 minOf(totalSize, startPos + dataSpec.length)
             }
+            val actualChunkLen = if (openedLen > 0L) {
+                minOf(openedLen, chunkSize)
+            } else {
+                minOf(chunkSize, (totalSize - startPos).coerceAtLeast(0L))
+            }
+            if (actualChunkLen <= 0L) {
+                runCatching { upstream.close() }
+                return null
+            }
 
+            // Zero-wait handoff: return immediately while streaming chunk 0 directly from upstream.
+            // Background parallel chunks spin up lazily after 256 KB sequential read so short
+            // MP4 moov / MKV Cues container probes complete at 0 ms overhead.
             mode = Mode.PROGRESSIVE_RANGE
             progressiveUri = finalUri
             progressiveTotalSize = totalSize
             progressiveCurrentOffset = startPos
             progressiveEndExclusive = requestedEnd
-            currentChunkBytes = firstBytes
+            streamingFirstChunkActive = true
+            progressiveFirstChunkBytesRead = 0L
+            progressiveFirstChunkEndExclusive = minOf(requestedEnd, startPos + actualChunkLen)
+            progressiveLookaheadStarted = false
+            currentChunkBytes = null
             currentChunkOffset = 0
-            nextChunkStartOffset = startPos + firstBytes.size
+            nextChunkStartOffset = progressiveFirstChunkEndExclusive
             resolvedUri = finalUri
             responseHeaders = headers
 
-            fillProgressiveLookahead(chunkSize)
             (requestedEnd - startPos).coerceAtLeast(0L)
         } catch (_: Exception) {
             runCatching { upstream.close() }
@@ -1344,6 +1558,41 @@ private class ParallelPrefetchDataSource(
     private fun readProgressiveRange(buffer: ByteArray, offset: Int, length: Int): Int {
         if (progressiveCurrentOffset >= progressiveEndExclusive) return C.RESULT_END_OF_INPUT
         val chunkSize = manager.config.progressiveChunkBytes.toLong()
+
+        // Stream chunk 0 live directly from upstream with zero eager buffering wait
+        if (streamingFirstChunkActive) {
+            val remainingInFirst = (progressiveFirstChunkEndExclusive - progressiveCurrentOffset)
+                .coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+            if (remainingInFirst > 0) {
+                val toRead = minOf(length, remainingInFirst)
+                val read = upstream.read(buffer, offset, toRead)
+                if (read > 0) {
+                    progressiveCurrentOffset += read
+                    progressiveFirstChunkBytesRead += read
+                    if (!progressiveLookaheadStarted &&
+                        (progressiveFirstChunkBytesRead >= PROGRESSIVE_LOOKAHEAD_TRIGGER_BYTES ||
+                            progressiveCurrentOffset >= progressiveFirstChunkEndExclusive)
+                    ) {
+                        progressiveLookaheadStarted = true
+                        fillProgressiveLookahead(chunkSize)
+                    }
+                    if (progressiveCurrentOffset >= progressiveFirstChunkEndExclusive) {
+                        streamingFirstChunkActive = false
+                        runCatching { upstream.close() }
+                    }
+                    return read
+                }
+            }
+            // Upstream chunk 0 finished early or reached boundary -> close and transition to parallel chunks
+            streamingFirstChunkActive = false
+            runCatching { upstream.close() }
+            if (progressiveCurrentOffset >= progressiveEndExclusive) return C.RESULT_END_OF_INPUT
+            if (!progressiveLookaheadStarted) {
+                progressiveLookaheadStarted = true
+                nextChunkStartOffset = progressiveCurrentOffset
+                fillProgressiveLookahead(chunkSize)
+            }
+        }
 
         var chunk = currentChunkBytes
         if (chunk == null || currentChunkOffset >= chunk.size) {
@@ -1451,9 +1700,15 @@ private class ParallelPrefetchDataSource(
                     streamingRemainingLimit = C.LENGTH_UNSET.toLong()
                 }
                 Mode.PROGRESSIVE_RANGE -> {
+                    if (streamingFirstChunkActive) {
+                        streamingFirstChunkActive = false
+                        runCatching { upstream.close() }
+                    }
                     while (pendingRangeChunks.isNotEmpty()) {
                         pendingRangeChunks.removeFirst().second.cancel(true)
                     }
+                    progressiveFirstChunkBytesRead = 0L
+                    progressiveLookaheadStarted = false
                     currentChunkBytes = null
                     currentChunkOffset = 0
                     progressiveUri = null

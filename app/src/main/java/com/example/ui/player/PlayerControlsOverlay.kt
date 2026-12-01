@@ -1170,10 +1170,20 @@ internal fun PlayerBottomBar(
                         onSelectSpeed = onSelectSpeed
                     )
 
+                    val isCustomAspectActive = aspectRatioMode != AspectRatioMode.FIT
                     Surface(
                         onClick = onCycleAspectRatio,
                         shape = RoundedCornerShape(10.dp),
-                        color = Color.White.copy(alpha = 0.14f),
+                        color = if (isCustomAspectActive) {
+                            CinemaAmber.copy(alpha = 0.22f)
+                        } else {
+                            Color.White.copy(alpha = 0.14f)
+                        },
+                        border = if (isCustomAspectActive) {
+                            BorderStroke(1.dp, CinemaAmber.copy(alpha = 0.65f))
+                        } else {
+                            null
+                        },
                         modifier = Modifier
                             .minimumInteractiveComponentSize()
                             .tvFocusHighlight(shape = RoundedCornerShape(10.dp))
@@ -1187,13 +1197,13 @@ internal fun PlayerBottomBar(
                             Icon(
                                 imageVector = Icons.Rounded.AspectRatio,
                                 contentDescription = stringResource(R.string.cd_aspect_ratio),
-                                tint = Color.White,
+                                tint = if (isCustomAspectActive) CinemaAmber else Color.White,
                                 modifier = Modifier.size(16.dp)
                             )
                             Text(
                                 text = aspectRatioMode.label,
                                 style = MaterialTheme.typography.labelMedium,
-                                color = Color.White
+                                color = if (isCustomAspectActive) CinemaAmber else Color.White
                             )
                         }
                     }

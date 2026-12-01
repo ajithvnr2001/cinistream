@@ -224,10 +224,17 @@ data class SubtitleAppearance(
     val bgPreset: SubtitleBgPreset = SubtitleBgPreset.TRANSLUCENT
 )
 
-enum class AspectRatioMode(val label: String) {
-    FIT("Fit"),
-    FILL("Fill"),
-    ZOOM("Zoom")
+enum class AspectRatioMode(
+    val label: String,
+    val hudSubtitle: String,
+    val baseZoomScale: Float = 1.0f
+) {
+    FIT("Fit", "Original aspect ratio", 1.0f),
+    ZOOM("Crop", "Crop to fill screen", 1.0f),
+    CINEMA_ZOOM("Cinema", "1.33× zoom · removes letterbox bars", 1.33f),
+    FILL("Stretch", "Stretch to screen edges", 1.0f),
+    RATIO_16_9("16:9", "Forced 16:9 widescreen", 1.0f),
+    RATIO_4_3("4:3", "Forced 4:3 classic", 1.0f)
 }
 
 data class SampleStream(

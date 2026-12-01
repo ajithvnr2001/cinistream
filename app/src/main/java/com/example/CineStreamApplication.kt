@@ -10,8 +10,10 @@ import coil.memory.MemoryCache
 import com.example.player.CinePlayerManager
 import com.example.player.DynamicSocksProxyManager
 import com.example.player.FastDnsResolver
+import com.example.player.MediaEdgeCache
 import com.example.player.ParallelHlsPrefetchManager
 import com.example.player.StreamingNetworkEngine
+import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.FfmpegLibrary
 import okhttp3.ConnectionPool
 import okhttp3.Dispatcher
 import okhttp3.OkHttpClient
@@ -65,6 +67,16 @@ class CineStreamApplication : Application(), ImageLoaderFactory {
             context = this,
             userAgent = CinePlayerManager.DEFAULT_USER_AGENT
         )
+        // Pre-open phone/tablet disk edge cache off the main thread (no-op on TV RAM-Direct)
+        MediaEdgeCache.warmUpAsync(this)
+        // Pre-load native FFmpeg .so libraries off the main thread so Frame 1 renders immediately
+        Thread({
+            runCatching { FfmpegLibrary.isAvailable() }
+        }, "CineStream-FfmpegWarmup").apply {
+            isDaemon = true
+            priority = Thread.MIN_PRIORITY + 1
+            start()
+        }
     }
 
     override fun newImageLoader(): ImageLoader {

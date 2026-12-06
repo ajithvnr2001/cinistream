@@ -52,7 +52,6 @@ import com.example.ui.player.DownloadsSheet
 import com.example.ui.player.DualSubtitleOverlay
 import com.example.ui.player.Hold2xSpeedPill
 import com.example.ui.player.LocalNetworkSheet
-import com.example.ui.player.SkipIntroButton
 import com.example.ui.player.SubtitleSheet
 import com.example.ui.player.TracksSheet
 import com.example.ui.player.UpNextCountdownCard
@@ -539,10 +538,9 @@ class CineStreamV24FeaturesTest {
     }
 
     @Test
-    fun playerV24Overlays_renderUpNextSkipIntroHold2xDualSubsAndEpgZapBanner() {
+    fun playerV24Overlays_renderUpNextHold2xDualSubsAndEpgZapBanner() {
         var playNowClicked = false
         var cancelClicked = false
-        var skipIntroClicked = false
 
         val series = JsonPlaylistItem(id = "s1", title = "Andor", url = "https://cdn.example/s1.m3u8")
         val nextEp = SeriesEpisode(
@@ -572,7 +570,6 @@ class CineStreamV24FeaturesTest {
                         onPlayNow = { playNowClicked = true },
                         onCancel = { cancelClicked = true }
                     )
-                    SkipIntroButton(onClick = { skipIntroClicked = true })
                     Hold2xSpeedPill()
                     DualSubtitleOverlay(text = "Secondary Tamil Caption")
                     ChannelZapEpgBanner(banner = epgBanner)
@@ -584,7 +581,6 @@ class CineStreamV24FeaturesTest {
         composeRule.onNodeWithTag("up_next_countdown_card").assertIsDisplayed()
         composeRule.onNodeWithTag("up_next_play_now_button").performClick()
         composeRule.onNodeWithTag("up_next_cancel_button").performClick()
-        composeRule.onNodeWithTag("skip_intro_button").performClick()
         composeRule.onNodeWithTag("hold_2x_speed_pill").assertIsDisplayed()
         composeRule.onNodeWithTag("dual_subtitle_overlay").assertIsDisplayed()
         composeRule.onNodeWithText("Secondary Tamil Caption").assertIsDisplayed()
@@ -593,7 +589,6 @@ class CineStreamV24FeaturesTest {
 
         assertTrue(playNowClicked)
         assertTrue(cancelClicked)
-        assertTrue(skipIntroClicked)
     }
 
     @Test

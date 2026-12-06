@@ -1,6 +1,6 @@
-# Playlists, Collections, External Audio, Live TV EPG, WebDAV & Hybrid CDN Guide (v1.41)
+# Playlists, Collections, External Audio, Live TV EPG, WebDAV & Hybrid CDN Guide (v1.51)
 
-CineStream v1.41 supports **Multi-JSON Movie, Movie Collection (Franchise) & Multi-Season Series catalogs**, **automatic JSON-defined External Audio URLs** (`eg-playlist-v3.json`, both online with isolated `4 MB` HLS audio prefetching and bundled into mobile offline downloads across `.mp3`, `.ac3`, `.flac`, `.wav`, `.m4a`, and `.m3u8`), **Up-Next & Next-Film manifest pre-warming**, **6-mode Android TV & Mobile Video Resize / Cinema 1.33× Zoom (`VideoResizeEngine`)**, **M3U / M3U8 Live TV + XMLTV EPG guides**, **Multi-Account Cloud/LAN WebDAV (TorBox, Nextcloud, NAS) & Jellyfin streaming** (including extensionless signed-CDN progressive `206 Range` acceleration), **Phone-to-TV Web Remote (including `load_audio`) & Local Wi-Fi Sync**, automatic **per-movie & catalog IMDb metadata enrichment**, and a **5-Layer Hybrid In-App CDN & Transport Acceleration Engine**.
+CineStream v1.51 supports **Multi-JSON Movie, Movie Collection (Franchise) & Multi-Season Series catalogs** (with unified Netflix-style center Previous/Next episode, film & M3U channel navigation and one-tap side-by-side Audio, Subtitles & Resolution switching), **Active-Mirror-First Multi-CDN Playback & Offline Download Failover** (including mixed HLS + direct MKV/MP4 mirror lists, bounded 64 KB range probing on extensionless signed TorBox/debrid URLs, strict-206 `4× → 1×` automatic fallback, and dynamic free-space limits), **automatic JSON-defined External Audio URLs** (`eg-playlist-v3.json`, both online with isolated `4 MB` HLS audio prefetching and bundled into mobile offline downloads across `.mp3`, `.ac3`, `.flac`, `.wav`, `.m4a`, and `.m3u8`), **Up-Next & Next-Film manifest pre-warming**, **v1.51 Video Freeze Auto-Recovery (`VideoFreezeWatchdog` + `TextureView` escape + forward keyframe hop)**, **v1.49–v1.50 Toggleable Auto-Sync Detector (`AutoSyncEngine` + `MkvSyncInspector`)**, **Anywhere Subtitle Placement & Dual Opacity (`SubtitlePlacementEngine` + non-dimming `SubtitlePositionPanel`)**, **Auto `SurfaceView` ↔ GPU-Matrix `TextureView` Android TV & Mobile Video Resize (`VideoResizeEngine` + non-dimming `TvResizeControlPanel`)**, **M3U / M3U8 Live TV + XMLTV EPG guides**, **Multi-Account Cloud/LAN WebDAV (TorBox, Nextcloud, NAS) & Jellyfin streaming**, **Phone-to-TV Web Remote (including `load_audio`) & Local Wi-Fi Sync**, automatic **per-movie & catalog IMDb metadata enrichment**, and a **5-Layer Hybrid In-App CDN & Transport Acceleration Engine**.
 
 ---
 
@@ -202,7 +202,7 @@ Flat `"episodes"` arrays (with `"season"` / `"seasonNumber"`) are also grouped i
 
 ### Series & Collection Continuity Features
 - **Per-Episode / Per-Film Resume & `Watched` Badges:** `SeriesDetailSheet` and `CollectionDetailSheet` display per-item progress bars and emerald `Watched` pills backed by Room v4.
-- **Up-Next 10s Countdown & Skip Intro (`+85s`):** Floating smoked-glass Up-Next card with *Play Now* / *Cancel* near episode or collection-film end (auto-advancing across season boundaries and franchise parts) plus a *Skip Intro (+85s)* pill during intros.
+- **Up-Next 10s Countdown:** Floating smoked-glass Up-Next card with *Play Now* / *Cancel* near episode or collection-film end (auto-advancing across season boundaries and franchise parts).
 
 ---
 

@@ -82,7 +82,7 @@ class BrightnessControlTest {
     }
 
     @Test
-    fun tvPlayerTopBar_showsBrightnessButtonRightNextToSub_andHidesOnMobile() {
+    fun tvPlayerTopBar_showsBrightnessButtonBeforeStats_andHidesTopSubButton() {
         composeRule.setContent {
             CineStreamTheme {
                 PlayerTopBar(
@@ -98,14 +98,12 @@ class BrightnessControlTest {
                     isTv = true,
                     tvOverscanHorizontal = 28.dp,
                     tvOverscanVertical = 20.dp,
-                    subButtonFocusRequester = remember { FocusRequester() },
                     statsButtonFocusRequester = remember { FocusRequester() },
                     episodesButtonFocusRequester = remember { FocusRequester() },
                     jsonButtonFocusRequester = remember { FocusRequester() },
                     m3uButtonFocusRequester = remember { FocusRequester() },
                     tracksButtonFocusRequester = remember { FocusRequester() },
                     onBack = {},
-                    onOpenSubtitles = {},
                     onToggleStatsForNerds = {},
                     onOpenSeriesEpisodes = {},
                     onOpenJsonCatalog = {},
@@ -118,12 +116,12 @@ class BrightnessControlTest {
             }
         }
 
-        val subBounds = composeRule.onNodeWithTag("player_subtitles_button").assertIsDisplayed().getUnclippedBoundsInRoot()
+        // Top-bar standalone Sub button moved under Audio in the combined bottom-bar sheet
+        composeRule.onNodeWithTag("player_subtitles_button").assertDoesNotExist()
         val brightBounds = composeRule.onNodeWithTag("player_brightness_button").assertIsDisplayed().getUnclippedBoundsInRoot()
         val statsBounds = composeRule.onNodeWithTag("player_stats_button").assertIsDisplayed().getUnclippedBoundsInRoot()
 
-        assertTrue("Brightness button should sit to the right of Sub", brightBounds.left >= subBounds.right)
-        assertTrue("Brightness button should sit immediately next to Sub before Stats", brightBounds.right <= statsBounds.left)
+        assertTrue("Brightness button should sit immediately before Stats", brightBounds.right <= statsBounds.left)
         composeRule.onNodeWithText("120%").assertIsDisplayed()
     }
 
@@ -171,7 +169,7 @@ class BrightnessControlTest {
 
     @Test
     fun buildConfig_matchesVersion35() {
-        assertEquals(41, BuildConfig.VERSION_CODE)
-        assertEquals("1.41", BuildConfig.VERSION_NAME)
+        assertEquals(51, BuildConfig.VERSION_CODE)
+        assertEquals("1.51", BuildConfig.VERSION_NAME)
     }
 }

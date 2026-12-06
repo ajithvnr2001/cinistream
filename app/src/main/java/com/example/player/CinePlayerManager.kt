@@ -24,6 +24,8 @@ import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.SeekParameters
 import androidx.media3.exoplayer.analytics.AnalyticsListener
+import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.hls.DefaultHlsExtractorFactory
 import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
@@ -35,6 +37,7 @@ import androidx.media3.exoplayer.trackselection.AdaptiveTrackSelection
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.exoplayer.upstream.DefaultAllocator
 import androidx.media3.exoplayer.upstream.DefaultBandwidthMeter
+import androidx.media3.exoplayer.video.VideoFrameMetadataListener
 import androidx.media3.extractor.DefaultExtractorsFactory
 import androidx.media3.extractor.ts.DefaultTsPayloadReaderFactory
 import com.example.CineStreamApplication
@@ -44,17 +47,25 @@ import com.example.model.StreamFormat
 import com.example.model.TrackOption
 import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.FfmpegLibrary
 import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.NextRenderersFactory
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 import okhttp3.ConnectionPool
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import java.util.Locale
 import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.abs
 
 /**
  * Rapidly-updating timeline position state kept isolated from [PlayerPlaybackState] so 500ms
@@ -94,6 +105,8 @@ data class PlayerPlaybackState(
     val isDecoderError: Boolean = false,
     val failedDecoderName: String? = null,
     val surfaceResetToken: Int = 0,
+    val forceTextureView: Boolean = false,
+    val videoFreezeRecoveryCount: Int = 0,
     val ffmpegAvailable: Boolean = false,
     val audioDelayMs: Long = 0L,
     val isExternalAudioActive: Boolean = false,
@@ -358,11 +371,49 @@ class CinePlayerManager(context: Context) {
 
     private val volumeBooster = AudioVolumeBooster()
     private val audioDelayUs = AtomicLong(0L)
+    private val subtitleDelayUs = AtomicLong(0L)
     private val mainHandler = Handler(Looper.getMainLooper())
     private var pendingAudioDelayRealign: Runnable? = null
     private var pendingAudioRealignAnchorMs: Long? = null
     private var pendingAudioRealignSetAtMs: Long = 0L
     private val frameDropAnalyzer = FrameDropAnalyzer()
+    private val videoFreezeWatchdog = VideoFreezeWatchdog()
+    private val renderedFrameCallbackCount = AtomicLong(0L)
+    @Volatile private var isVideoSurfaceBackgrounded: Boolean = false
+
+    // Thread-safe position snapshot for lock-free AudioProcessor speech-VAD timeline
+    private val lastObservedPosMs = AtomicLong(0L)
+    private val lastObservedPosElapsedMs = AtomicLong(0L)
+    private val lastObservedIsPlaying = AtomicBoolean(false)
+    @Volatile private var lastObservedSpeed: Float = 1.0f
+    private val autoSyncEngine = AutoSyncEngine()
+    private val _autoSyncState = MutableStateFlow(AutoSyncSnapshot())
+    val autoSyncState: StateFlow<AutoSyncSnapshot> = _autoSyncState.asStateFlow()
+    private val syncScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var mkvInspectJob: Job? = null
+    private var lastAutoSyncEvalElapsedMs: Long = 0L
+    @Volatile private var currentSubtitleOffsetMsForSync: Long = 0L
+    @Volatile private var autoSyncEnabled: Boolean = true
+    @Volatile private var lastAutoSyncMediaUrl: String = ""
+    @Volatile private var lastAutoSyncMediaHeaders: Map<String, String> = emptyMap()
+
+    private val speechVadAudioProcessor = SpeechVadAudioProcessor(
+        playbackPositionMsProvider = {
+            val basePos = lastObservedPosMs.get()
+            if (!lastObservedIsPlaying.get()) {
+                basePos
+            } else {
+                val dt = (SystemClock.elapsedRealtime() - lastObservedPosElapsedMs.get()).coerceIn(0L, 1_500L)
+                basePos + (dt * lastObservedSpeed).toLong()
+            }
+        },
+        onSpeechFrameEnergy = { posMs, energy ->
+            if (autoSyncEnabled) {
+                autoSyncEngine.recordSpeechEnergy(posMs, energy)
+            }
+        }
+    )
+
     private val asyncQueueingEnabled: Boolean = MediaCodecQueueingPolicy.shouldUseAsyncQueueing(
         isConstrainedOrTv = isTelevisionDevice || isConstrainedDevice
     )
@@ -371,6 +422,8 @@ class CinePlayerManager(context: Context) {
     @Volatile private var preferredDecoderMode: VideoDecoderMode = VideoDecoderMode.AUTO
     @Volatile private var effectiveDecoderMode: VideoDecoderMode = VideoDecoderMode.AUTO
     @Volatile private var activeVideoDecoderName: String = ""
+    @Volatile private var lastKnownHwVideoDecoderName: String = ""
+    private var pendingSurfaceRecoveryAction: Runnable? = null
     private val sessionBlockedCodecs = CopyOnWriteArraySet<String>()
     private val triedFallbackVideoTrackIds = CopyOnWriteArraySet<String>()
     private var autoSwFallbackAttempted: Boolean = false
@@ -390,9 +443,20 @@ class CinePlayerManager(context: Context) {
 
     // NextRenderersFactory injects native FFmpeg software video (10-bit HEVC Main10, AV1, H.264, VP9)
     // and audio (DTS, AC-3, E-AC-3, TrueHD, FLAC) renderers right behind platform HW MediaCodec.
-    // Audio sync is handled upstream at the SampleStream layer via AudioSyncMediaSource so it works
-    // identically on HLS muxed/demuxed segments, PCM, FFmpeg, and HDMI AC-3/E-AC-3 passthrough.
-    private val renderersFactory = NextRenderersFactory(context).apply {
+    // Audio & embedded subtitle sync are handled upstream at the SampleStream layer via AudioSyncMediaSource.
+    private val renderersFactory = object : NextRenderersFactory(context) {
+        override fun buildAudioSink(
+            context: Context,
+            enableFloatOutput: Boolean,
+            enableAudioTrackPlaybackParams: Boolean
+        ): AudioSink {
+            return DefaultAudioSink.Builder(context)
+                .setEnableFloatOutput(enableFloatOutput)
+                .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
+                .setAudioProcessors(arrayOf(speechVadAudioProcessor))
+                .build()
+        }
+    }.apply {
         setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
         setEnableDecoderFallback(true)
         if (asyncQueueingEnabled) {
@@ -464,6 +528,32 @@ class CinePlayerManager(context: Context) {
     var onSmartVpnStallCandidate: ((estimatedBps: Long) -> Unit)? = null
     var onSmartVpnFatalNetworkError: ((reason: String) -> Boolean)? = null
     var onExternalAudioLoadFailed: ((failedAudio: ExternalAudioTrack, reason: String) -> Unit)? = null
+    var onVideoFreezeRecovery: ((action: VideoFreezeRecoveryAction, message: String) -> Unit)? = null
+
+    private val videoFrameMetadataListener = VideoFrameMetadataListener { presentationTimeUs, _, _, _ ->
+        renderedFrameCallbackCount.incrementAndGet()
+        autoSyncEngine.recordLiveAvClockSkew(
+            videoFramePtsUs = presentationTimeUs,
+            playerPositionMs = lastObservedPosMs.get()
+        )
+    }
+    private var isVideoFrameMetadataListenerAttached: Boolean = false
+
+    private fun attachVideoFrameMetadataListenerIfNeeded() {
+        if (isVideoFrameMetadataListenerAttached) return
+        runCatching {
+            player.setVideoFrameMetadataListener(videoFrameMetadataListener)
+            isVideoFrameMetadataListenerAttached = true
+        }
+    }
+
+    private fun detachVideoFrameMetadataListenerIfNeeded() {
+        if (!isVideoFrameMetadataListenerAttached) return
+        runCatching {
+            player.clearVideoFrameMetadataListener(videoFrameMetadataListener)
+        }
+        isVideoFrameMetadataListenerAttached = false
+    }
 
     private val windowBytesLoaded = AtomicLong(0L)
     private val sessionBytesLoaded = AtomicLong(0L)
@@ -733,16 +823,26 @@ class CinePlayerManager(context: Context) {
                 activeMirrorIndex++
                 cdnFailoverCount++
                 val nextUrl = candidateUrls[activeMirrorIndex]
+                val nextFormat = CdnMirrorResolver.resolveMirrorStreamFormat(
+                    targetUrl = nextUrl,
+                    fallbackFormat = activeMediaFormat,
+                    isFailoverSwitch = true
+                )
+                activeMediaFormat = nextFormat
+                parallelPrefetchManager.resetSession()
+                externalAudioPrefetchManager.resetSession()
                 val nextHost = PlayerStatsFormatter.extractHostLabel(nextUrl, isLocal = false)
                 onCdnFailover?.invoke(nextHost, activeMirrorIndex + 1, candidateUrls.size)
                 prepareResolvedUrl(
                     targetUrl = nextUrl,
-                    format = activeMediaFormat,
+                    format = nextFormat,
                     externalSubtitles = lastLoadedSubtitles,
                     startPositionMs = resumeMs,
                     autoPlay = lastAutoPlay,
                     autoSelectSubtitleId = lastAutoSelectSubtitleId,
-                    resetSessionCounters = false
+                    resetSessionCounters = false,
+                    externalAudios = lastLoadedExternalAudios,
+                    autoSelectAudioId = lastAutoSelectAudioId
                 )
                 return
             }
@@ -851,6 +951,9 @@ class CinePlayerManager(context: Context) {
             initializationDurationMs: Long
         ) {
             activeVideoDecoderName = decoderName
+            if (decoderName.isNotBlank() && !DecoderFallbackHelper.isSoftwareCodecName(decoderName)) {
+                lastKnownHwVideoDecoderName = decoderName
+            }
             _state.update {
                 it.copy(
                     activeVideoDecoderName = decoderName,
@@ -903,6 +1006,7 @@ class CinePlayerManager(context: Context) {
         lastAutoPlay = autoPlay
 
         // Fresh media resets per-session prefetch queue, QUIC watchdog, failed codec blocklist & cache bypass
+        cancelPendingSurfaceRecovery()
         parallelPrefetchManager.resetSession()
         externalAudioPrefetchManager.resetSession()
         quicWatchdog.reset()
@@ -913,6 +1017,12 @@ class CinePlayerManager(context: Context) {
         autoHwFallbackAttempted = false
         effectiveDecoderMode = preferredDecoderMode
         activeVideoDecoderName = ""
+        lastKnownHwVideoDecoderName = ""
+        renderedFrameCallbackCount.set(0L)
+        attachVideoFrameMetadataListenerIfNeeded()
+        videoFreezeWatchdog.resetForNewMedia(SystemClock.elapsedRealtime())
+        _state.update { it.copy(videoFreezeRecoveryCount = 0, forceTextureView = false) }
+        resetAutoSyncForMedia(initialUrl = candidateUrls.firstOrNull() ?: mediaUri, headers = headers, startPosMs = startPositionMs)
         player.trackSelectionParameters = player.trackSelectionParameters
             .buildUpon()
             .clearOverridesOfType(C.TRACK_TYPE_VIDEO)
@@ -955,21 +1065,276 @@ class CinePlayerManager(context: Context) {
             )
         }
         if (changed && reloadActiveStream) {
+            cancelPendingSurfaceRecovery()
             val targetUrl = candidateUrls.getOrNull(activeMirrorIndex) ?: activeMediaUri
             if (!targetUrl.isNullOrBlank()) {
                 val resumeMs = player.currentPosition.takeIf { it > 0L } ?: lastRequestedStartPosMs
                 val wasPlaying = player.playWhenReady || _state.value.errorMessage != null
                 activeVideoDecoderName = ""
+                if (mode == VideoDecoderMode.HARDWARE || mode == VideoDecoderMode.AUTO) {
+                    lastKnownHwVideoDecoderName = ""
+                }
+                videoFreezeWatchdog.markSeekOrTransition(SystemClock.elapsedRealtime(), resetConsecutiveBudget = true)
                 prepareResolvedUrl(
                     targetUrl = targetUrl,
                     format = activeMediaFormat,
                     externalSubtitles = lastLoadedSubtitles,
+                    externalAudios = lastLoadedExternalAudios,
                     startPositionMs = resumeMs,
                     autoPlay = wasPlaying,
                     autoSelectSubtitleId = lastAutoSelectSubtitleId,
+                    autoSelectAudioId = lastAutoSelectAudioId,
                     resetSessionCounters = false,
                     forceResetRenderer = true
                 )
+            }
+        }
+    }
+
+    /**
+     * Marks whether the video surface is intentionally detached because the activity stopped
+     * in Background Audio mode so [VideoFreezeWatchdog] never false-triggers while screen is off.
+     */
+    fun setVideoSurfaceBackgrounded(backgrounded: Boolean) {
+        isVideoSurfaceBackgrounded = backgrounded
+        if (!backgrounded) {
+            videoFreezeWatchdog.markSeekOrTransition(SystemClock.elapsedRealtime(), graceMs = 2_500L)
+        }
+    }
+
+    /**
+     * Gives [VideoFreezeWatchdog] a short grace window when switching between SurfaceView and
+     * TextureView (e.g., Resize/Zoom toggles) so decoder surface handoff never false-triggers.
+     */
+    fun notifyVideoSurfaceTransition() {
+        videoFreezeWatchdog.markSeekOrTransition(SystemClock.elapsedRealtime(), graceMs = 2_500L)
+    }
+
+    private fun cancelPendingSurfaceRecovery() {
+        pendingSurfaceRecoveryAction?.let { mainHandler.removeCallbacks(it) }
+        pendingSurfaceRecoveryAction = null
+    }
+
+    /**
+     * Detaches the deadlocked video surface, bumps [PlayerPlaybackState.surfaceResetToken] (and
+     * optionally forces GPU-composed TextureView to bypass Android TV SurfaceView HWC overlays),
+     * and waits 140 ms for Compose to bind the fresh PlayerView surface BEFORE MediaCodec
+     * configures or seeks — eliminating null-surface / PlaceholderSurface recovery freezes.
+     */
+    private fun schedulePostSurfaceReset(
+        forceTextureView: Boolean,
+        stopPlayerFirst: Boolean,
+        onSurfaceReady: () -> Unit
+    ) {
+        cancelPendingSurfaceRecovery()
+        player.clearVideoSurface()
+        if (stopPlayerFirst) {
+            player.stop()
+            player.clearMediaItems()
+            allocator.trim()
+        }
+        _state.update {
+            it.copy(
+                surfaceResetToken = it.surfaceResetToken + 1,
+                forceTextureView = it.forceTextureView || forceTextureView,
+                ffmpegAvailable = isFfmpegExtensionAvailable
+            )
+        }
+        val runnable = Runnable {
+            pendingSurfaceRecoveryAction = null
+            onSurfaceReady()
+        }
+        pendingSurfaceRecoveryAction = runnable
+        mainHandler.postDelayed(runnable, 140L)
+    }
+
+    private fun resolveStuckHardwareCodecName(): String? {
+        val current = activeVideoDecoderName.takeIf {
+            it.isNotBlank() && !DecoderFallbackHelper.isSoftwareCodecName(it)
+        }
+        if (current != null) return current
+        return lastKnownHwVideoDecoderName.takeIf {
+            it.isNotBlank() && !DecoderFallbackHelper.isSoftwareCodecName(it)
+        }
+    }
+
+    /**
+     * Manual "Unfreeze Video" recovery triggered by the user from More Options or Stats for Nerds.
+     * Switches onto TextureView, waits for the fresh surface to attach, hops cleanly past the stuck
+     * keyframe, and automatically escalates to Software FFmpeg if the hardware decoder was already stuck.
+     */
+    fun manualUnfreezeVideo() {
+        val nowElapsed = SystemClock.elapsedRealtime()
+        val preSnapshot = videoFreezeWatchdog.snapshot(nowElapsed)
+        videoFreezeWatchdog.markManualRecovery(nowElapsed)
+        frameDropAnalyzer.markSeekOrTransition(nowElapsed)
+        bypassEdgeCacheForSession = true
+        val targetUrl = candidateUrls.getOrNull(activeMirrorIndex) ?: activeMediaUri
+        val currentPos = player.currentPosition.takeIf { it > 0L } ?: lastRequestedStartPosMs
+        val durationMs = player.duration.takeIf { it != C.TIME_UNSET && it > 0L } ?: 0L
+        val isLive = player.isCurrentMediaItemLive
+        val resumeMs = VideoFreezeWatchdog.computeRecoveryResumePositionMs(
+            currentPositionMs = currentPos,
+            durationMs = durationMs,
+            isLiveStream = isLive,
+            forwardNudgeMs = 1_000L
+        )
+        val wasPlaying = player.playWhenReady || _state.value.isPlaying || _state.value.errorMessage != null
+        val snapshot = videoFreezeWatchdog.snapshot(nowElapsed)
+        _state.update { it.copy(videoFreezeRecoveryCount = snapshot.totalRecoveries) }
+
+        val canSwitchToSw = preferredDecoderMode != VideoDecoderMode.HARDWARE &&
+            effectiveDecoderMode != VideoDecoderMode.SOFTWARE
+        val shouldEscalateToSw = canSwitchToSw &&
+            (preSnapshot.hardwareRecoveryAttempts >= 1 || preSnapshot.isFreezeDetected)
+
+        if (shouldEscalateToSw) {
+            resolveStuckHardwareCodecName()?.let { sessionBlockedCodecs.add(it) }
+            autoSwFallbackAttempted = true
+            effectiveDecoderMode = VideoDecoderMode.SOFTWARE
+        }
+
+        if (!targetUrl.isNullOrBlank()) {
+            activeVideoDecoderName = ""
+            schedulePostSurfaceReset(forceTextureView = true, stopPlayerFirst = true) {
+                prepareResolvedUrl(
+                    targetUrl = targetUrl,
+                    format = activeMediaFormat,
+                    externalSubtitles = lastLoadedSubtitles,
+                    externalAudios = lastLoadedExternalAudios,
+                    startPositionMs = resumeMs,
+                    autoPlay = wasPlaying,
+                    autoSelectSubtitleId = lastAutoSelectSubtitleId,
+                    autoSelectAudioId = lastAutoSelectAudioId,
+                    resetSessionCounters = false,
+                    forceResetRenderer = false
+                )
+            }
+        } else {
+            schedulePostSurfaceReset(forceTextureView = true, stopPlayerFirst = false) {
+                player.setSeekParameters(SeekParameters.NEXT_SYNC)
+                player.seekTo(resumeMs)
+                player.setSeekParameters(SeekParameters.CLOSEST_SYNC)
+            }
+        }
+        val msg = if (shouldEscalateToSw) {
+            val swLabel = if (isFfmpegExtensionAvailable) "Software FFmpeg" else "Software Decoder"
+            "Switched to $swLabel & refreshed surface…"
+        } else {
+            "Resetting video surface & decoder…"
+        }
+        onVideoFreezeRecovery?.invoke(
+            if (shouldEscalateToSw) VideoFreezeRecoveryAction.FALLBACK_TO_SOFTWARE else VideoFreezeRecoveryAction.HARD_HARDWARE_RESET,
+            msg
+        )
+    }
+
+    private fun executeAutoVideoFreezeRecovery(action: VideoFreezeRecoveryAction) {
+        val nowElapsed = SystemClock.elapsedRealtime()
+        frameDropAnalyzer.markSeekOrTransition(nowElapsed)
+        val currentPos = player.currentPosition.takeIf { it > 0L } ?: lastRequestedStartPosMs
+        val durationMs = player.duration.takeIf { it != C.TIME_UNSET && it > 0L } ?: 0L
+        val isLive = player.isCurrentMediaItemLive
+        val wasPlaying = player.playWhenReady || _state.value.isPlaying
+        val targetUrl = candidateUrls.getOrNull(activeMirrorIndex) ?: activeMediaUri
+        val snapshot = videoFreezeWatchdog.snapshot(nowElapsed)
+        _state.update { it.copy(videoFreezeRecoveryCount = snapshot.totalRecoveries) }
+
+        when (action) {
+            VideoFreezeRecoveryAction.NONE -> Unit
+
+            VideoFreezeRecoveryAction.SOFT_SURFACE_RESYNC -> {
+                // Tier 1: Detach/re-attach surface, wait for fresh surface binding, then jump cleanly
+                // to the NEXT IDR keyframe (+500ms / NEXT_SYNC) instead of snapping backwards into the same bad GOP.
+                val resumeMs = VideoFreezeWatchdog.computeRecoveryResumePositionMs(
+                    currentPositionMs = currentPos,
+                    durationMs = durationMs,
+                    isLiveStream = isLive,
+                    forwardNudgeMs = 500L
+                )
+                schedulePostSurfaceReset(forceTextureView = false, stopPlayerFirst = false) {
+                    player.setSeekParameters(SeekParameters.NEXT_SYNC)
+                    player.seekTo(resumeMs)
+                    player.setSeekParameters(SeekParameters.CLOSEST_SYNC)
+                    if (wasPlaying) {
+                        player.playWhenReady = true
+                    }
+                }
+                onVideoFreezeRecovery?.invoke(action, "Video frozen — resyncing frame…")
+            }
+
+            VideoFreezeRecoveryAction.HARD_HARDWARE_RESET,
+            VideoFreezeRecoveryAction.SOFTWARE_HARD_RESET -> {
+                // Tier 2 (or Software hard reset): Switch onto GPU-composed TextureView (breaks Android TV
+                // SurfaceView HWC deadlocks), full renderer teardown, wait for fresh surface, and hop past
+                // the corrupt GOP (+1.0s on HW, +2.0s on SW).
+                bypassEdgeCacheForSession = true
+                val nudgeMs = if (action == VideoFreezeRecoveryAction.SOFTWARE_HARD_RESET) 2_000L else 1_000L
+                val resumeMs = VideoFreezeWatchdog.computeRecoveryResumePositionMs(
+                    currentPositionMs = currentPos,
+                    durationMs = durationMs,
+                    isLiveStream = isLive,
+                    forwardNudgeMs = nudgeMs
+                )
+                if (!targetUrl.isNullOrBlank()) {
+                    activeVideoDecoderName = ""
+                    schedulePostSurfaceReset(forceTextureView = true, stopPlayerFirst = true) {
+                        prepareResolvedUrl(
+                            targetUrl = targetUrl,
+                            format = activeMediaFormat,
+                            externalSubtitles = lastLoadedSubtitles,
+                            externalAudios = lastLoadedExternalAudios,
+                            startPositionMs = resumeMs,
+                            autoPlay = wasPlaying,
+                            autoSelectSubtitleId = lastAutoSelectSubtitleId,
+                            autoSelectAudioId = lastAutoSelectAudioId,
+                            resetSessionCounters = false,
+                            forceResetRenderer = false
+                        )
+                    }
+                } else {
+                    schedulePostSurfaceReset(forceTextureView = true, stopPlayerFirst = false) {
+                        player.setSeekParameters(SeekParameters.NEXT_SYNC)
+                        player.seekTo(resumeMs)
+                        player.setSeekParameters(SeekParameters.CLOSEST_SYNC)
+                    }
+                }
+                onVideoFreezeRecovery?.invoke(action, "Video decoder reset — resuming…")
+            }
+
+            VideoFreezeRecoveryAction.FALLBACK_TO_SOFTWARE -> {
+                // Tier 3 (after 2 HW retries): Blocklist the last known hung HW decoder (even if Tier 2
+                // cleared activeVideoDecoderName!), force TextureView, wait for fresh surface, and switch
+                // seamlessly to Software / NextLib FFmpeg just ahead of the stuck frame.
+                bypassEdgeCacheForSession = true
+                resolveStuckHardwareCodecName()?.let { sessionBlockedCodecs.add(it) }
+                autoSwFallbackAttempted = true
+                effectiveDecoderMode = VideoDecoderMode.SOFTWARE
+                activeVideoDecoderName = ""
+                val resumeMs = VideoFreezeWatchdog.computeRecoveryResumePositionMs(
+                    currentPositionMs = currentPos,
+                    durationMs = durationMs,
+                    isLiveStream = isLive,
+                    forwardNudgeMs = 1_000L
+                )
+                if (!targetUrl.isNullOrBlank()) {
+                    schedulePostSurfaceReset(forceTextureView = true, stopPlayerFirst = true) {
+                        prepareResolvedUrl(
+                            targetUrl = targetUrl,
+                            format = activeMediaFormat,
+                            externalSubtitles = lastLoadedSubtitles,
+                            externalAudios = lastLoadedExternalAudios,
+                            startPositionMs = resumeMs,
+                            autoPlay = wasPlaying,
+                            autoSelectSubtitleId = lastAutoSelectSubtitleId,
+                            autoSelectAudioId = lastAutoSelectAudioId,
+                            resetSessionCounters = false,
+                            forceResetRenderer = false
+                        )
+                    }
+                }
+                val swLabel = if (isFfmpegExtensionAvailable) "Software FFmpeg" else "Software Decoder"
+                onVideoFreezeRecovery?.invoke(action, "Hardware video stuck — switched to $swLabel")
             }
         }
     }
@@ -1157,6 +1522,17 @@ class CinePlayerManager(context: Context) {
     }
 
     /**
+     * Returns the currently active resolved CDN mirror URL (or primary media URI) so offline
+     * downloads can start on the proven working node first.
+     */
+    fun getActiveResolvedUrl(): String? = candidateUrls.getOrNull(activeMirrorIndex) ?: activeMediaUri
+
+    /**
+     * Returns the full deduplicated list of CDN candidate URLs for the current session.
+     */
+    fun getActiveCandidateUrls(): List<String> = candidateUrls.toList()
+
+    /**
      * Manually hops to the next available CDN mirror node while preserving the exact playback timestamp.
      * Returns the new mirror host label if switched, or null if only one URL exists.
      */
@@ -1166,14 +1542,24 @@ class CinePlayerManager(context: Context) {
         val wasPlaying = player.playWhenReady
         activeMirrorIndex = (activeMirrorIndex + 1) % candidateUrls.size
         val nextUrl = candidateUrls[activeMirrorIndex]
+        val nextFormat = CdnMirrorResolver.resolveMirrorStreamFormat(
+            targetUrl = nextUrl,
+            fallbackFormat = activeMediaFormat,
+            isFailoverSwitch = true
+        )
+        activeMediaFormat = nextFormat
+        parallelPrefetchManager.resetSession()
+        externalAudioPrefetchManager.resetSession()
         prepareResolvedUrl(
             targetUrl = nextUrl,
-            format = activeMediaFormat,
+            format = nextFormat,
             externalSubtitles = lastLoadedSubtitles,
             startPositionMs = resumeMs,
             autoPlay = wasPlaying,
             autoSelectSubtitleId = lastAutoSelectSubtitleId,
-            resetSessionCounters = false
+            resetSessionCounters = false,
+            externalAudios = lastLoadedExternalAudios,
+            autoSelectAudioId = lastAutoSelectAudioId
         )
         return PlayerStatsFormatter.extractHostLabel(nextUrl, activeMediaIsLocal)
     }
@@ -1197,6 +1583,7 @@ class CinePlayerManager(context: Context) {
             resetStatsSession(targetUrl, format)
         } else {
             activeMediaUri = targetUrl
+            activeMediaFormat = format
             activeMediaIsLocal = targetUrl.startsWith("content://") || targetUrl.startsWith("file://")
             frameDropAnalyzer.markSeekOrTransition(SystemClock.elapsedRealtime())
         }
@@ -1293,11 +1680,15 @@ class CinePlayerManager(context: Context) {
             mediaSourceFactory.createMediaSource(mediaItemBuilder.build())
         }
 
-        // Wrap ONLY the primary source in AudioSyncMediaSource so embedded audio shifts cleanly
-        // without ever double-shifting external audio tracks (which have their own independent sync).
+        // Wrap ONLY the primary source in AudioSyncMediaSource so embedded audio & embedded subtitles
+        // shift cleanly without ever double-shifting external audio or external subtitle tracks.
         val syncedPrimarySource: MediaSource = AudioSyncMediaSource(
             mediaSource = rawPrimarySource,
-            audioDelayUsProvider = { audioDelayUs.get() }
+            audioDelayUsProvider = { audioDelayUs.get() },
+            subtitleDelayUsProvider = { subtitleDelayUs.get() },
+            onFirstTrackPts = { trackType, rawPtsUs ->
+                autoSyncEngine.recordFirstTrackPts(trackType, rawPtsUs)
+            }
         )
 
         val finalMediaSource: MediaSource = if (!needsExplicitMerge) {
@@ -1399,6 +1790,8 @@ class CinePlayerManager(context: Context) {
         sessionBytesLoaded.set(0L)
         droppedFramesCount.set(0L)
         frameDropAnalyzer.reset(SystemClock.elapsedRealtime())
+        renderedFrameCallbackCount.set(0L)
+        videoFreezeWatchdog.resetForNewMedia(SystemClock.elapsedRealtime())
         hasReachedReadyOnce = false
         rebufferCount = 0
         rebufferStartedAtElapsedMs = 0L
@@ -1442,10 +1835,60 @@ class CinePlayerManager(context: Context) {
         val isLive = player.isCurrentMediaItemLive
         val bufferAheadMs = (buffered - pos).coerceAtLeast(0L)
         parallelPrefetchManager.setLowBufferMode(bufferAheadMs < 8_000L)
+        val nowElapsed = SystemClock.elapsedRealtime()
         val isSwDec = DecoderFallbackHelper.isSoftwareCodecName(activeVideoDecoderName) ||
             effectiveDecoderMode == VideoDecoderMode.SOFTWARE
-        val fdSnap = frameDropAnalyzer.snapshot(SystemClock.elapsedRealtime(), isSoftwareDecoder = isSwDec)
+        val fdSnap = frameDropAnalyzer.snapshot(nowElapsed, isSoftwareDecoder = isSwDec)
         parallelPrefetchManager.setCpuThrottleMode(fdSnap.shouldThrottlePrefetch)
+
+        val isPlayingNow = player.isPlaying
+        lastObservedPosMs.set(pos)
+        lastObservedPosElapsedMs.set(nowElapsed)
+        lastObservedIsPlaying.set(isPlayingNow)
+        lastObservedSpeed = player.playbackParameters.speed.coerceAtLeast(0.25f)
+
+        // Evaluate Silent Video Freeze Watchdog + Auto-Sync Engine on ticks while media is loaded.
+        if (hasLoadedMedia()) {
+            val hasActiveVideoTrack = player.videoFormat != null ||
+                (_state.value.videoWidth > 0 && _state.value.videoHeight > 0) ||
+                _state.value.videoTracks.any { it.isSelected }
+            val counters = player.videoDecoderCounters?.also { it.ensureUpdated() }
+            val decoderRendered = counters?.renderedOutputBufferCount?.toLong() ?: 0L
+            val decoderDropped = maxOf(
+                (counters?.droppedBufferCount?.toLong() ?: 0L) +
+                    (counters?.droppedToKeyframeCount?.toLong() ?: 0L),
+                droppedFramesCount.get()
+            )
+            val callbackFrames = renderedFrameCallbackCount.get()
+            val canFallbackToSoftware = preferredDecoderMode != VideoDecoderMode.HARDWARE &&
+                effectiveDecoderMode != VideoDecoderMode.SOFTWARE
+            val freezeEval = videoFreezeWatchdog.evaluate(
+                nowElapsedMs = nowElapsed,
+                isPlaying = isPlayingNow,
+                isPlaybackReady = player.playbackState == Player.STATE_READY,
+                hasActiveVideoTrack = hasActiveVideoTrack,
+                isBackgroundAudioActive = isVideoSurfaceBackgrounded,
+                playbackPositionMs = pos,
+                playbackSpeed = player.playbackParameters.speed,
+                decoderRenderedCount = decoderRendered,
+                callbackFrameCount = callbackFrames,
+                isSoftwareDecoder = isSwDec,
+                canFallbackToSoftware = canFallbackToSoftware,
+                droppedFrameCount = decoderDropped,
+                playWhenReady = player.playWhenReady,
+                isBuffering = player.playbackState == Player.STATE_BUFFERING,
+                bufferAheadMs = bufferAheadMs
+            )
+            if (freezeEval.action != VideoFreezeRecoveryAction.NONE) {
+                executeAutoVideoFreezeRecovery(freezeEval.action)
+            }
+
+            if (autoSyncEnabled && nowElapsed - lastAutoSyncEvalElapsedMs >= 3_000L) {
+                lastAutoSyncEvalElapsedMs = nowElapsed
+                evaluateAutoSyncTick(currentPositionMs = pos, nowElapsedMs = nowElapsed)
+            }
+        }
+
         val cur = _progressState.value
         val loopStart = activeAbLoopStartMs
         val loopEnd = activeAbLoopEndMs
@@ -1524,6 +1967,7 @@ class CinePlayerManager(context: Context) {
         val isSwDec = DecoderFallbackHelper.isSoftwareCodecName(activeVideoDecoderName) ||
             effectiveDecoderMode == VideoDecoderMode.SOFTWARE
         val fdSnap = frameDropAnalyzer.snapshot(nowElapsed, isSoftwareDecoder = isSwDec)
+        val freezeSnap = videoFreezeWatchdog.snapshot(nowElapsed)
         parallelPrefetchManager.setCpuThrottleMode(fdSnap.shouldThrottlePrefetch)
         _networkStats.value = PlayerNetworkStats(
             streamHost = PlayerStatsFormatter.extractHostLabel(activeMediaUri, activeMediaIsLocal),
@@ -1568,10 +2012,18 @@ class CinePlayerManager(context: Context) {
             prefetchHits = prefetchSnapshot.cacheHits,
             activeVideoDecoderName = activeVideoDecoderName,
             effectiveDecoderMode = effectiveDecoderMode,
+            renderedVideoFps = freezeSnap.renderedFps,
+            videoFreezeRecoveryCount = freezeSnap.totalRecoveries,
+            videoFreezeStatus = freezeSnap.status,
+            videoFreezeStatusLabel = freezeSnap.statusSummary,
+            isVideoFreezeDetected = freezeSnap.isFreezeDetected,
             privateDnsMode = fastDnsResolver.privateDnsMode,
             nordVpnActive = nordLynxTunnelActive || socksProxyManager.isProxyActive,
             nordVpnServerHost = nordLynxEndpointHost.ifBlank { socksProxyManager.config.host },
             systemVpnActive = SystemVpnMonitor.isSystemVpnActive(appContext),
+            autoSyncSummary = if (autoSyncEnabled) _autoSyncState.value.headline else "Off",
+            avClockSkewMs = if (autoSyncEnabled) _autoSyncState.value.liveAvClockSkewMs else 0L,
+            audioOutputRouteLabel = _autoSyncState.value.audioOutputRoute.label,
             networkActivityHistoryKBps = networkHistory.toList(),
             bufferHealthHistorySec = bufferHistory.toList()
         )
@@ -1584,10 +2036,16 @@ class CinePlayerManager(context: Context) {
      */
     fun stopAndTrimBuffers() {
         cancelPendingAudioDelayRealign()
+        mkvInspectJob?.cancel()
+        mkvInspectJob = null
+        speechVadAudioProcessor.captureEnabled = false
+        autoSyncEngine.resetForNewMedia()
+        _autoSyncState.value = if (autoSyncEnabled) AutoSyncSnapshot() else AutoSyncSnapshot.disabled()
         syncPlaybackProgress()
         parallelPrefetchManager.resetSession()
         externalAudioPrefetchManager.resetSession()
         player.playWhenReady = false
+        detachVideoFrameMetadataListenerIfNeeded()
         player.clearVideoSurface()
         player.stop()
         player.clearMediaItems()
@@ -1621,6 +2079,7 @@ class CinePlayerManager(context: Context) {
 
     fun seekTo(positionMs: Long) {
         cancelPendingAudioDelayRealign()
+        cancelPendingSurfaceRecovery()
         val clamped = positionMs.coerceAtLeast(0L)
         val effectiveSeekMs = AudioDelayMath.computeRealignSeekPositionMs(
             currentPositionMs = clamped,
@@ -1628,7 +2087,12 @@ class CinePlayerManager(context: Context) {
             durationMs = player.duration.takeIf { it != C.TIME_UNSET && it > 0L },
             isExternalAudioActive = _state.value.isExternalAudioActive
         )
-        frameDropAnalyzer.markSeekOrTransition(SystemClock.elapsedRealtime())
+        val nowElapsed = SystemClock.elapsedRealtime()
+        frameDropAnalyzer.markSeekOrTransition(nowElapsed)
+        videoFreezeWatchdog.markSeekOrTransition(nowElapsed, resetConsecutiveBudget = true)
+        autoSyncEngine.resetTimelineAfterSeekOrOffsetChange()
+        lastObservedPosMs.set(clamped)
+        lastObservedPosElapsedMs.set(nowElapsed)
         player.setSeekParameters(SeekParameters.CLOSEST_SYNC)
         player.seekTo(effectiveSeekMs)
         _progressState.update { it.copy(currentPositionMs = clamped) }
@@ -1723,6 +2187,9 @@ class CinePlayerManager(context: Context) {
         val previous = _state.value.audioDelayMs
         audioDelayUs.set(clamped * 1_000L)
         _state.update { it.copy(audioDelayMs = clamped) }
+        if (clamped != previous) {
+            autoSyncEngine.resetTimelineAfterSeekOrOffsetChange()
+        }
         if (realignPlayback && clamped != previous) {
             scheduleAudioDelayRealign(targetDelayMs = clamped, debounceMs = debounceMs)
         }
@@ -1736,6 +2203,175 @@ class CinePlayerManager(context: Context) {
 
     fun resetAudioDelayMs() {
         setAudioDelayMs(0L, realignPlayback = true, debounceMs = 0L)
+    }
+
+    /**
+     * Shifts embedded subtitle track timestamps (`C.TRACK_TYPE_TEXT` via [AudioSyncMediaSource])
+     * in real time with an in-buffer micro-seek so MKV VobSub/PGS/SRT/ASS and MP4/HLS embedded
+     * captions sync cleanly without reloading the video stream.
+     */
+    fun setEmbeddedSubtitleDelayMs(
+        delayMs: Long,
+        realignPlayback: Boolean = true
+    ) {
+        val clamped = AudioDelayMath.clampDelayMs(delayMs)
+        val previous = subtitleDelayUs.get() / 1_000L
+        currentSubtitleOffsetMsForSync = clamped
+        subtitleDelayUs.set(clamped * 1_000L)
+        if (clamped != previous) {
+            autoSyncEngine.resetTimelineAfterSeekOrOffsetChange()
+            if (realignPlayback) {
+                scheduleAudioDelayRealign(targetDelayMs = _state.value.audioDelayMs, debounceMs = 120L)
+            }
+        }
+    }
+
+    fun updateTrackedSubtitleOffsetForAutoSync(offsetMs: Long) {
+        currentSubtitleOffsetMsForSync = AudioDelayMath.clampDelayMs(offsetMs)
+    }
+
+    fun setAutoSyncEnabled(enabled: Boolean) {
+        if (autoSyncEnabled == enabled && (enabled || _autoSyncState.value.status == AutoSyncStatus.DISABLED)) {
+            return
+        }
+        autoSyncEnabled = enabled
+        if (!enabled) {
+            mkvInspectJob?.cancel()
+            mkvInspectJob = null
+            speechVadAudioProcessor.captureEnabled = false
+            autoSyncEngine.resetForNewMedia()
+            _autoSyncState.value = AutoSyncSnapshot.disabled()
+        } else {
+            if (hasLoadedMedia() && lastAutoSyncMediaUrl.isNotBlank()) {
+                val posMs = player.currentPosition.coerceAtLeast(0L)
+                resetAutoSyncForMedia(
+                    initialUrl = lastAutoSyncMediaUrl,
+                    headers = lastAutoSyncMediaHeaders,
+                    startPosMs = posMs
+                )
+            } else {
+                _autoSyncState.value = AutoSyncSnapshot()
+            }
+        }
+    }
+
+    fun recordSubtitleCueState(hasActiveCues: Boolean) {
+        if (!autoSyncEnabled || !hasLoadedMedia()) return
+        val posMs = player.currentPosition.coerceAtLeast(0L)
+        autoSyncEngine.recordSubtitleCueState(mediaPositionMs = posMs, hasActiveCues = hasActiveCues)
+    }
+
+    fun triggerAutoSyncScanNow() {
+        if (!autoSyncEnabled) {
+            _autoSyncState.value = AutoSyncSnapshot.disabled()
+            return
+        }
+        val nowElapsed = SystemClock.elapsedRealtime()
+        lastAutoSyncEvalElapsedMs = nowElapsed
+        autoSyncEngine.setAudioOutputRoute(AutoSyncEngine.detectAudioOutputRoute(appContext))
+        val posMs = if (hasLoadedMedia()) player.currentPosition.coerceAtLeast(0L) else 0L
+        evaluateAutoSyncTick(currentPositionMs = posMs, nowElapsedMs = nowElapsed)
+    }
+
+    fun setProgressiveFpsDriftCompensation(enabled: Boolean) {
+        autoSyncEngine.setProgressiveFpsDriftEnabled(enabled)
+        val audit = autoSyncEngine.getMkvAudit()
+        if (enabled && audit.fpsDriftKind != FpsDriftKind.NONE && hasLoadedMedia()) {
+            val posMs = player.currentPosition.coerceAtLeast(0L)
+            val estDelay = audit.estimatedProgressiveDriftMsAt(posMs)
+            if (abs(estDelay - _state.value.audioDelayMs) >= 100L) {
+                setAudioDelayMs(estDelay, realignPlayback = true, debounceMs = 0L)
+            }
+        }
+        triggerAutoSyncScanNow()
+    }
+
+    private fun resetAutoSyncForMedia(
+        initialUrl: String,
+        headers: Map<String, String>,
+        startPosMs: Long
+    ) {
+        lastAutoSyncMediaUrl = initialUrl
+        lastAutoSyncMediaHeaders = headers
+        mkvInspectJob?.cancel()
+        mkvInspectJob = null
+        autoSyncEngine.resetForNewMedia()
+        if (!autoSyncEnabled) {
+            speechVadAudioProcessor.captureEnabled = false
+            _autoSyncState.value = AutoSyncSnapshot.disabled()
+            return
+        }
+        val route = AutoSyncEngine.detectAudioOutputRoute(appContext)
+        autoSyncEngine.setAudioOutputRoute(route)
+        lastObservedPosMs.set(startPosMs.coerceAtLeast(0L))
+        lastObservedPosElapsedMs.set(SystemClock.elapsedRealtime())
+        lastAutoSyncEvalElapsedMs = 0L
+        speechVadAudioProcessor.captureEnabled = true
+        _autoSyncState.value = autoSyncEngine.analyzeAndSnapshot(
+            isPcmObserving = speechVadAudioProcessor.isObservingPcm,
+            currentAudioDelayMs = _state.value.audioDelayMs,
+            currentSubtitleOffsetMs = currentSubtitleOffsetMsForSync,
+            currentPositionMs = startPosMs,
+            nowMs = SystemClock.elapsedRealtime()
+        )
+        // Inspect MKV/WebM container track durations & FPS in the background (128 KB head+tail peek)
+        if (MkvSyncInspector.isCandidateMkvUri(initialUrl) ||
+            initialUrl.startsWith("http://", ignoreCase = true) ||
+            initialUrl.startsWith("https://", ignoreCase = true) ||
+            initialUrl.startsWith("file://", ignoreCase = true)
+        ) {
+            mkvInspectJob = syncScope.launch {
+                val audit = MkvSyncInspector.inspectUri(initialUrl, headers)
+                if (autoSyncEnabled && audit.isMatroska) {
+                    autoSyncEngine.setMkvAudit(audit)
+                    val snap = autoSyncEngine.analyzeAndSnapshot(
+                        isPcmObserving = speechVadAudioProcessor.isObservingPcm,
+                        currentAudioDelayMs = _state.value.audioDelayMs,
+                        currentSubtitleOffsetMs = currentSubtitleOffsetMsForSync,
+                        currentPositionMs = lastObservedPosMs.get(),
+                        nowMs = SystemClock.elapsedRealtime()
+                    )
+                    if (autoSyncEnabled) {
+                        _autoSyncState.value = snap
+                    }
+                }
+            }
+        }
+    }
+
+    private fun evaluateAutoSyncTick(currentPositionMs: Long, nowElapsedMs: Long) {
+        if (!autoSyncEnabled) return
+        // Refresh route (handles Bluetooth headset connect/disconnect mid-playback)
+        autoSyncEngine.setAudioOutputRoute(AutoSyncEngine.detectAudioOutputRoute(appContext))
+
+        // If progressive 24.000<->23.976 FPS drift tracking is enabled, smoothly keep audio locked
+        // within +/-150 ms without jarring micro-seeks.
+        if (autoSyncEngine.isProgressiveFpsDriftEnabled()) {
+            val audit = autoSyncEngine.getMkvAudit()
+            if (audit.fpsDriftKind != FpsDriftKind.NONE && currentPositionMs > 15_000L) {
+                val targetDelay = audit.estimatedProgressiveDriftMsAt(currentPositionMs)
+                if (abs(targetDelay - _state.value.audioDelayMs) >= 150L) {
+                    setAudioDelayMs(targetDelay, realignPlayback = true, debounceMs = 0L)
+                }
+            }
+        }
+
+        val audioDelaySnapshot = _state.value.audioDelayMs
+        val subOffsetSnapshot = currentSubtitleOffsetMsForSync
+        val isPcm = speechVadAudioProcessor.isObservingPcm
+        syncScope.launch {
+            if (!autoSyncEnabled) return@launch
+            val snap = autoSyncEngine.analyzeAndSnapshot(
+                isPcmObserving = isPcm,
+                currentAudioDelayMs = audioDelaySnapshot,
+                currentSubtitleOffsetMs = subOffsetSnapshot,
+                currentPositionMs = currentPositionMs,
+                nowMs = nowElapsedMs
+            )
+            if (autoSyncEnabled) {
+                _autoSyncState.value = snap
+            }
+        }
     }
 
     private fun cancelPendingAudioDelayRealign() {
@@ -1838,6 +2474,7 @@ class CinePlayerManager(context: Context) {
             }
         }
         player.trackSelectionParameters = builder.build()
+        videoFreezeWatchdog.markSeekOrTransition(SystemClock.elapsedRealtime())
     }
 
     fun pause() {
@@ -1846,9 +2483,15 @@ class CinePlayerManager(context: Context) {
 
     fun release() {
         cancelPendingAudioDelayRealign()
+        cancelPendingSurfaceRecovery()
+        mkvInspectJob?.cancel()
+        mkvInspectJob = null
+        speechVadAudioProcessor.captureEnabled = false
+        syncScope.cancel()
         parallelPrefetchManager.release()
         externalAudioPrefetchManager.release()
         volumeBooster.release()
+        detachVideoFrameMetadataListenerIfNeeded()
         player.removeAnalyticsListener(analyticsListener)
         player.removeListener(listener)
         player.clearVideoSurface()

@@ -34,7 +34,9 @@ import androidx.media3.exoplayer.upstream.Allocator
 @OptIn(UnstableApi::class)
 class AudioSyncMediaSource(
     mediaSource: MediaSource,
-    private val audioDelayUsProvider: () -> Long
+    private val audioDelayUsProvider: () -> Long,
+    private val subtitleDelayUsProvider: (() -> Long)? = null,
+    private val onFirstTrackPts: ((trackType: Int, rawPtsUs: Long) -> Unit)? = null
 ) : WrappingMediaSource(mediaSource) {
 
     override fun createPeriod(
@@ -43,7 +45,12 @@ class AudioSyncMediaSource(
         startPositionUs: Long
     ): MediaPeriod {
         val delegatePeriod = mediaSource.createPeriod(id, allocator, startPositionUs)
-        return AudioSyncMediaPeriod(delegatePeriod, audioDelayUsProvider)
+        return AudioSyncMediaPeriod(
+            delegate = delegatePeriod,
+            audioDelayUsProvider = audioDelayUsProvider,
+            subtitleDelayUsProvider = subtitleDelayUsProvider,
+            onFirstTrackPts = onFirstTrackPts
+        )
     }
 
     override fun releasePeriod(mediaPeriod: MediaPeriod) {
@@ -53,16 +60,22 @@ class AudioSyncMediaSource(
 }
 
 /**
- * [MediaPeriod] wrapper that intercepts `C.TRACK_TYPE_AUDIO` [SampleStream]s returned by
- * `HlsMediaPeriod`, `DashMediaPeriod`, `ProgressiveMediaPeriod`, or `MergingMediaPeriod`
- * while preserving exact unwrap/rewrap semantics so underlying HLS/DASH periods never see
- * foreign [SampleStream] instances.
+ * [MediaPeriod] wrapper that intercepts `C.TRACK_TYPE_AUDIO` and (when configured) `C.TRACK_TYPE_TEXT`
+ * [SampleStream]s returned by `HlsMediaPeriod`, `DashMediaPeriod`, `ProgressiveMediaPeriod`, or
+ * `MergingMediaPeriod` while preserving exact unwrap/rewrap semantics.
  */
 @OptIn(UnstableApi::class)
 class AudioSyncMediaPeriod(
     val delegate: MediaPeriod,
-    private val audioDelayUsProvider: () -> Long
+    private val audioDelayUsProvider: () -> Long,
+    private val subtitleDelayUsProvider: (() -> Long)? = null,
+    private val onFirstTrackPts: ((trackType: Int, rawPtsUs: Long) -> Unit)? = null
 ) : MediaPeriod, MediaPeriod.Callback {
+
+    constructor(
+        delegate: MediaPeriod,
+        audioDelayUsProvider: () -> Long
+    ) : this(delegate, audioDelayUsProvider, null, null)
 
     private var callback: MediaPeriod.Callback? = null
 
@@ -89,7 +102,7 @@ class AudioSyncMediaPeriod(
     ): Long {
         val childStreams = arrayOfNulls<SampleStream>(streams.size)
         for (i in streams.indices) {
-            childStreams[i] = (streams[i] as? AudioOffsetSampleStream)?.delegate ?: streams[i]
+            childStreams[i] = unwrapStream(streams[i])
         }
 
         val resultPositionUs = delegate.selectTracks(
@@ -102,14 +115,43 @@ class AudioSyncMediaPeriod(
 
         for (i in streams.indices) {
             val childStream = childStreams[i]
-            val existingWrapper = streams[i] as? AudioOffsetSampleStream
+            val selection = selections.getOrNull(i)
+            val prevStream = streams[i]
             streams[i] = when {
                 childStream == null -> null
-                isAudioSelection(selections.getOrNull(i)) -> {
-                    if (existingWrapper != null && existingWrapper.delegate === childStream) {
-                        existingWrapper
+                isAudioSelection(selection) -> {
+                    val existing = prevStream as? AudioOffsetSampleStream
+                    if (existing != null && existing.delegate === childStream) {
+                        existing
                     } else {
-                        AudioOffsetSampleStream(childStream, audioDelayUsProvider)
+                        AudioOffsetSampleStream(
+                            delegate = childStream,
+                            audioDelayUsProvider = audioDelayUsProvider,
+                            onFirstRawPtsUs = onFirstTrackPts?.let { cb -> { pts -> cb(1, pts) } }
+                        )
+                    }
+                }
+                isTextSelection(selection) && subtitleDelayUsProvider != null -> {
+                    val existing = prevStream as? SubtitleOffsetSampleStream
+                    if (existing != null && existing.delegate === childStream) {
+                        existing
+                    } else {
+                        SubtitleOffsetSampleStream(
+                            delegate = childStream,
+                            subtitleDelayUsProvider = subtitleDelayUsProvider,
+                            onFirstRawPtsUs = onFirstTrackPts?.let { cb -> { pts -> cb(2, pts) } }
+                        )
+                    }
+                }
+                isVideoSelection(selection) && onFirstTrackPts != null -> {
+                    val existing = prevStream as? FirstPtsObserverSampleStream
+                    if (existing != null && existing.delegate === childStream) {
+                        existing
+                    } else {
+                        FirstPtsObserverSampleStream(
+                            delegate = childStream,
+                            onFirstRawPtsUs = { pts -> onFirstTrackPts.invoke(0, pts) }
+                        )
                     }
                 }
                 else -> childStream
@@ -120,8 +162,10 @@ class AudioSyncMediaPeriod(
 
     override fun discardBuffer(positionUs: Long, toKeyframe: Boolean) {
         val delayUs = audioDelayUsProvider()
-        val safePositionUs = if (delayUs > 0L) {
-            (positionUs - delayUs).coerceAtLeast(0L)
+        val subDelayUs = subtitleDelayUsProvider?.invoke() ?: 0L
+        val maxPosDelay = maxOf(delayUs, subDelayUs, 0L)
+        val safePositionUs = if (maxPosDelay > 0L) {
+            (positionUs - maxPosDelay).coerceAtLeast(0L)
         } else {
             positionUs
         }
@@ -165,6 +209,13 @@ class AudioSyncMediaPeriod(
         callback?.onContinueLoadingRequested(this)
     }
 
+    private fun unwrapStream(stream: SampleStream?): SampleStream? = when (stream) {
+        is AudioOffsetSampleStream -> stream.delegate
+        is SubtitleOffsetSampleStream -> stream.delegate
+        is FirstPtsObserverSampleStream -> stream.delegate
+        else -> stream
+    }
+
     companion object {
         internal fun isAudioSelection(selection: ExoTrackSelection?): Boolean {
             if (selection == null) return false
@@ -174,6 +225,29 @@ class AudioSyncMediaPeriod(
             val format = runCatching { selection.selectedFormat }.getOrNull() ?: group.getFormat(0)
             return MimeTypes.isAudio(format.sampleMimeType) ||
                 MimeTypes.isAudio(format.containerMimeType)
+        }
+
+        internal fun isTextSelection(selection: ExoTrackSelection?): Boolean {
+            if (selection == null) return false
+            val group = selection.trackGroup
+            if (group.type == C.TRACK_TYPE_TEXT) return true
+            if (group.length <= 0) return false
+            val format = runCatching { selection.selectedFormat }.getOrNull() ?: group.getFormat(0)
+            return MimeTypes.isText(format.sampleMimeType) ||
+                format.sampleMimeType == MimeTypes.APPLICATION_VOBSUB ||
+                format.sampleMimeType == MimeTypes.APPLICATION_PGS ||
+                format.sampleMimeType == MimeTypes.APPLICATION_SUBRIP ||
+                format.sampleMimeType == MimeTypes.APPLICATION_TTML ||
+                format.sampleMimeType == MimeTypes.APPLICATION_DVBSUBS
+        }
+
+        internal fun isVideoSelection(selection: ExoTrackSelection?): Boolean {
+            if (selection == null) return false
+            val group = selection.trackGroup
+            if (group.type == C.TRACK_TYPE_VIDEO) return true
+            if (group.length <= 0) return false
+            val format = runCatching { selection.selectedFormat }.getOrNull() ?: group.getFormat(0)
+            return MimeTypes.isVideo(format.sampleMimeType)
         }
     }
 }
@@ -191,8 +265,16 @@ class AudioSyncMediaPeriod(
 @OptIn(UnstableApi::class)
 class AudioOffsetSampleStream(
     val delegate: SampleStream,
-    private val audioDelayUsProvider: () -> Long
+    private val audioDelayUsProvider: () -> Long,
+    private val onFirstRawPtsUs: ((Long) -> Unit)? = null
 ) : SampleStream {
+
+    constructor(
+        delegate: SampleStream,
+        audioDelayUsProvider: () -> Long
+    ) : this(delegate, audioDelayUsProvider, null)
+
+    private var observedFirstPts = false
 
     override fun isReady(): Boolean = delegate.isReady()
 
@@ -209,7 +291,14 @@ class AudioOffsetSampleStream(
         val isPeek = (readFlags and SampleStream.FLAG_PEEK) != 0
         while (true) {
             val result = delegate.readData(formatHolder, buffer, readFlags)
-            if (result != C.RESULT_BUFFER_READ || buffer.isEndOfStream || delayUs == 0L) {
+            if (result != C.RESULT_BUFFER_READ || buffer.isEndOfStream) {
+                return result
+            }
+            if (!observedFirstPts && !isPeek && buffer.timeUs >= 0L) {
+                observedFirstPts = true
+                onFirstRawPtsUs?.invoke(buffer.timeUs)
+            }
+            if (delayUs == 0L) {
                 return result
             }
             val shiftedTimeUs = buffer.timeUs + delayUs
@@ -227,4 +316,96 @@ class AudioOffsetSampleStream(
         val adjustedPositionUs = (positionUs - delayUs).coerceAtLeast(0L)
         return delegate.skipData(adjustedPositionUs)
     }
+}
+
+/**
+ * [SampleStream] wrapper for embedded `C.TRACK_TYPE_TEXT` subtitles (MKV VobSub/PGS/SRT/ASS,
+ * MP4 tx3g, HLS WebVTT) that shifts cue packet timestamps by `subtitleDelayUsProvider()` so
+ * embedded subtitles can be synced in real time just like external `.srt`/`.vtt` files.
+ */
+@OptIn(UnstableApi::class)
+class SubtitleOffsetSampleStream(
+    val delegate: SampleStream,
+    private val subtitleDelayUsProvider: () -> Long,
+    private val onFirstRawPtsUs: ((Long) -> Unit)? = null
+) : SampleStream {
+
+    private var observedFirstPts = false
+
+    override fun isReady(): Boolean = delegate.isReady()
+
+    override fun maybeThrowError() {
+        delegate.maybeThrowError()
+    }
+
+    override fun readData(
+        formatHolder: FormatHolder,
+        buffer: DecoderInputBuffer,
+        readFlags: Int
+    ): Int {
+        val delayUs = subtitleDelayUsProvider()
+        val isPeek = (readFlags and SampleStream.FLAG_PEEK) != 0
+        while (true) {
+            val result = delegate.readData(formatHolder, buffer, readFlags)
+            if (result != C.RESULT_BUFFER_READ || buffer.isEndOfStream) {
+                return result
+            }
+            if (!observedFirstPts && !isPeek && buffer.timeUs >= 0L) {
+                observedFirstPts = true
+                onFirstRawPtsUs?.invoke(buffer.timeUs)
+            }
+            if (delayUs == 0L) {
+                return result
+            }
+            val shiftedTimeUs = buffer.timeUs + delayUs
+            if (shiftedTimeUs < 0L && !isPeek) {
+                buffer.clear()
+                continue
+            }
+            buffer.timeUs = shiftedTimeUs.coerceAtLeast(0L)
+            return result
+        }
+    }
+
+    override fun skipData(positionUs: Long): Int {
+        val delayUs = subtitleDelayUsProvider()
+        val adjustedPositionUs = (positionUs - delayUs).coerceAtLeast(0L)
+        return delegate.skipData(adjustedPositionUs)
+    }
+}
+
+/**
+ * Lightweight pass-through [SampleStream] observer that captures the very first video frame PTS
+ * once per period without touching any buffer timestamps.
+ */
+@OptIn(UnstableApi::class)
+private class FirstPtsObserverSampleStream(
+    val delegate: SampleStream,
+    private val onFirstRawPtsUs: (Long) -> Unit
+) : SampleStream {
+
+    private var observed = false
+
+    override fun isReady(): Boolean = delegate.isReady()
+
+    override fun maybeThrowError() {
+        delegate.maybeThrowError()
+    }
+
+    override fun readData(
+        formatHolder: FormatHolder,
+        buffer: DecoderInputBuffer,
+        readFlags: Int
+    ): Int {
+        val result = delegate.readData(formatHolder, buffer, readFlags)
+        if (!observed && result == C.RESULT_BUFFER_READ && !buffer.isEndOfStream &&
+            (readFlags and SampleStream.FLAG_PEEK) == 0 && buffer.timeUs >= 0L
+        ) {
+            observed = true
+            onFirstRawPtsUs(buffer.timeUs)
+        }
+        return result
+    }
+
+    override fun skipData(positionUs: Long): Int = delegate.skipData(positionUs)
 }

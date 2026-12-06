@@ -54,3 +54,21 @@ private val _volumeUp: ImageVector by lazy {
 val Icons.AutoMirrored.Rounded.Logout: ImageVector get() = _logout
 val Icons.AutoMirrored.Rounded.VolumeOff: ImageVector get() = _volumeOff
 val Icons.AutoMirrored.Rounded.VolumeUp: ImageVector get() = _volumeUp
+
+private val _formatAlignLeft: ImageVector by lazy {
+    autoMirroredIcon(
+        "FormatAlignLeft",
+        "M14,15H4c-0.55,0 -1,0.45 -1,1s0.45,1 1,1h10c0.55,0 1,-0.45 1,-1S14.55,15 14,15zM14,7H4C3.45,7 3,7.45 3,8s0.45,1 1,1h10c0.55,0 1,-0.45 1,-1S14.55,7 14,7zM4,13h16c0.55,0 1,-0.45 1,-1s-0.45,-1 -1,-1H4c-0.55,0 -1,0.45 -1,1S3.45,13 4,13zM4,21h16c0.55,0 1,-0.45 1,-1s-0.45,-1 -1,-1H4c-0.55,0 -1,0.45 -1,1S3.45,21 4,21zM3,4c0,0.55 0.45,1 1,1h16c0.55,0 1,-0.45 1,-1s-0.45,-1 -1,-1H4C3.45,3 3,3.45 3,4z"
+    )
+}
+
+private val _formatAlignRight: ImageVector by lazy {
+    autoMirroredIcon(
+        "FormatAlignRight",
+        "M4,21h16c0.55,0 1,-0.45 1,-1s-0.45,-1 -1,-1H4c-0.55,0 -1,0.45 -1,1S3.45,21 4,21zM10,17h10c0.55,0 1,-0.45 1,-1s-0.45,-1 -1,-1H10c-0.55,0 -1,0.45 -1,1S9.45,17 10,17zM4,13h16c0.55,0 1,-0.45 1,-1s-0.45,-1 -1,-1H4c-0.55,0 -1,0.45 -1,1S3.45,13 4,13zM10,9h10c0.55,0 1,-0.45 1,-1s-0.45,-1 -1,-1H10C9.45,7 9,7.45 9,8S9.45,9 10,9zM3,4c0,0.55 0.45,1 1,1h16c0.55,0 1,-0.45 1,-1s-0.45,-1 -1,-1H4C3.45,3 3,3.45 3,4z"
+    )
+}
+
+val Icons.AutoMirrored.Rounded.FormatAlignLeft: ImageVector get() = _formatAlignLeft
+val Icons.AutoMirrored.Rounded.FormatAlignRight: ImageVector get() = _formatAlignRight
+

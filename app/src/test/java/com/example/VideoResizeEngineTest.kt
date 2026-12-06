@@ -1,7 +1,10 @@
 package com.example
 
 import android.content.Context
+import android.graphics.Matrix
 import android.view.Gravity
+import android.view.LayoutInflater
+import android.view.TextureView
 import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
@@ -10,6 +13,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.material3.Button
 import androidx.compose.material3.Text
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -21,6 +25,7 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.media3.common.C
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.ui.AspectRatioFrameLayout
@@ -28,7 +33,9 @@ import androidx.media3.ui.PlayerView
 import androidx.test.core.app.ApplicationProvider
 import com.example.model.AspectRatioMode
 import com.example.player.VideoResizeEngine
+import com.example.player.VideoSurfaceBackend
 import com.example.ui.player.AspectRatioHudBadge
+import com.example.ui.player.TvResizeControlPanel
 import com.example.ui.theme.CineStreamTheme
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -49,8 +56,288 @@ class VideoResizeEngineTest {
     val composeTestRule = createComposeRule()
 
     @Test
+    fun resolveSurfaceBackend_switchesAutomaticallyForModesZoomFfmpegAndPip() {
+        // Default HW Fit at 100% stays on zero-copy SurfaceView
+        assertEquals(
+            VideoSurfaceBackend.SURFACE_VIEW,
+            VideoResizeEngine.resolveSurfaceBackend(
+                mode = AspectRatioMode.FIT,
+                customZoomScale = 1.0f,
+                isSoftwareDecoder = false,
+                isInPipMode = false
+            )
+        )
+
+        // Any active resize mode switches to GPU-matrix TextureView
+        listOf(
+            AspectRatioMode.ZOOM,
+            AspectRatioMode.CINEMA_ZOOM,
+            AspectRatioMode.FILL,
+            AspectRatioMode.RATIO_16_9,
+            AspectRatioMode.RATIO_4_3
+        ).forEach { activeMode ->
+            assertEquals(
+                "Expected TEXTURE_VIEW for $activeMode",
+                VideoSurfaceBackend.TEXTURE_VIEW,
+                VideoResizeEngine.resolveSurfaceBackend(mode = activeMode)
+            )
+        }
+
+        // Custom zoom > 1.01x switches to TextureView even in Fit
+        assertEquals(
+            VideoSurfaceBackend.TEXTURE_VIEW,
+            VideoResizeEngine.resolveSurfaceBackend(
+                mode = AspectRatioMode.FIT,
+                customZoomScale = 1.35f
+            )
+        )
+
+        // Software FFmpeg decoder always uses TextureView even in Fit
+        assertEquals(
+            VideoSurfaceBackend.TEXTURE_VIEW,
+            VideoResizeEngine.resolveSurfaceBackend(
+                mode = AspectRatioMode.FIT,
+                customZoomScale = 1.0f,
+                isSoftwareDecoder = true
+            )
+        )
+
+        // Picture-in-Picture always forces zero-copy SurfaceView
+        assertEquals(
+            VideoSurfaceBackend.SURFACE_VIEW,
+            VideoResizeEngine.resolveSurfaceBackend(
+                mode = AspectRatioMode.CINEMA_ZOOM,
+                customZoomScale = 1.50f,
+                isSoftwareDecoder = true,
+                isInPipMode = true
+            )
+        )
+    }
+
+    @Test
+    fun textureTransformSpec_handlesTrueUltrawideBakedLetterbox4by3SarAndRotation() {
+        // 1. 1920x1080 TV playing native 2.40:1 (1920x800) movie
+        val fitUltrawide = VideoResizeEngine.computeTextureTransformSpec(
+            mode = AspectRatioMode.FIT,
+            viewWidthPx = 1920,
+            viewHeightPx = 1080,
+            videoWidthPx = 1920,
+            videoHeightPx = 800
+        )
+        assertEquals(1.0f, fitUltrawide.scaleX, 0.002f)
+        assertEquals(800f / 1080f, fitUltrawide.scaleY, 0.002f)
+
+        val cropUltrawide = VideoResizeEngine.computeTextureTransformSpec(
+            mode = AspectRatioMode.ZOOM,
+            viewWidthPx = 1920,
+            viewHeightPx = 1080,
+            videoWidthPx = 1920,
+            videoHeightPx = 800
+        )
+        assertEquals(1.35f, cropUltrawide.scaleX, 0.002f)
+        assertEquals(1.0f, cropUltrawide.scaleY, 0.002f)
+
+        // Smart Cinema on native 2.40:1 fills height cleanly without double-zooming to 1.80x
+        val cinemaNativeUltrawide = VideoResizeEngine.computeTextureTransformSpec(
+            mode = AspectRatioMode.CINEMA_ZOOM,
+            viewWidthPx = 1920,
+            viewHeightPx = 1080,
+            videoWidthPx = 1920,
+            videoHeightPx = 800
+        )
+        assertEquals(1.35f, cinemaNativeUltrawide.scaleX, 0.002f)
+        assertEquals(1.0f, cinemaNativeUltrawide.scaleY, 0.002f)
+
+        // 2. 1920x1080 TV playing 1920x1080 stream with baked-in 2.39:1 letterbox bars
+        val cinemaBakedBars = VideoResizeEngine.computeTextureTransformSpec(
+            mode = AspectRatioMode.CINEMA_ZOOM,
+            viewWidthPx = 1920,
+            viewHeightPx = 1080,
+            videoWidthPx = 1920,
+            videoHeightPx = 1080
+        )
+        assertEquals(1.34f, cinemaBakedBars.scaleX, 0.002f)
+        assertEquals(1.34f, cinemaBakedBars.scaleY, 0.002f)
+
+        // 3. 1920x1080 TV playing 4:3 classic (1440x1080) with Fit, Crop, Stretch, and Forced 4:3
+        val fit43 = VideoResizeEngine.computeTextureTransformSpec(
+            mode = AspectRatioMode.FIT,
+            viewWidthPx = 1920,
+            viewHeightPx = 1080,
+            videoWidthPx = 1440,
+            videoHeightPx = 1080
+        )
+        assertEquals(0.75f, fit43.scaleX, 0.002f)
+        assertEquals(1.0f, fit43.scaleY, 0.002f)
+
+        val stretch43 = VideoResizeEngine.computeTextureTransformSpec(
+            mode = AspectRatioMode.FILL,
+            viewWidthPx = 1920,
+            viewHeightPx = 1080,
+            videoWidthPx = 1440,
+            videoHeightPx = 1080
+        )
+        assertEquals(1.0f, stretch43.scaleX, 0.002f)
+        assertEquals(1.0f, stretch43.scaleY, 0.002f)
+
+        // 4. Non-square pixel aspect ratio (anamorphic DVD 720x480 with PAR 32/27 -> 16:9)
+        val anamorphicFit = VideoResizeEngine.computeTextureTransformSpec(
+            mode = AspectRatioMode.FIT,
+            viewWidthPx = 1920,
+            viewHeightPx = 1080,
+            videoWidthPx = 720,
+            videoHeightPx = 480,
+            pixelWidthHeightRatio = 32f / 27f
+        )
+        assertEquals(1.0f, anamorphicFit.scaleX, 0.005f)
+        assertEquals(1.0f, anamorphicFit.scaleY, 0.005f)
+
+        // 5. Custom TV 145% zoom multiplies cleanly around center pivot
+        val tvZoom145 = VideoResizeEngine.computeTextureTransformSpec(
+            mode = AspectRatioMode.FIT,
+            viewWidthPx = 1920,
+            viewHeightPx = 1080,
+            videoWidthPx = 1920,
+            videoHeightPx = 1080,
+            customZoomScale = 1.45f
+        )
+        assertEquals(1.45f, tvZoom145.scaleX, 0.002f)
+        assertEquals(1.45f, tvZoom145.scaleY, 0.002f)
+        assertEquals(960f, tvZoom145.pivotX, 0.1f)
+        assertEquals(540f, tvZoom145.pivotY, 0.1f)
+
+        // 6. Metadata badge and bottom-bar pill formatting
+        assertEquals(
+            "1920×800 · 2.40:1 · GPU Matrix",
+            VideoResizeEngine.formatAspectMetadataBadge(1920, 800, 1.0f, 0, VideoSurfaceBackend.TEXTURE_VIEW)
+        )
+        assertEquals(
+            "1920×1080 · 16:9 · Surface",
+            VideoResizeEngine.formatAspectMetadataBadge(1920, 1080, 1.0f, 0, VideoSurfaceBackend.SURFACE_VIEW)
+        )
+        assertEquals("Fit", VideoResizeEngine.formatAspectPillLabel(AspectRatioMode.FIT, 1.0f))
+        assertEquals("145%", VideoResizeEngine.formatAspectPillLabel(AspectRatioMode.FIT, 1.45f))
+        assertEquals("Cinema 135%", VideoResizeEngine.formatAspectPillLabel(AspectRatioMode.CINEMA_ZOOM, 1.35f))
+    }
+
+    @Test
+    fun textureViewPlayerView_appliesGpuMatrixInsideMatchParentAndKeepsSubtitlesUnclipped() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val playerView = LayoutInflater.from(context)
+            .inflate(R.layout.player_view_texture, null) as PlayerView
+        val widthSpec = View.MeasureSpec.makeMeasureSpec(1920, View.MeasureSpec.EXACTLY)
+        val heightSpec = View.MeasureSpec.makeMeasureSpec(1080, View.MeasureSpec.EXACTLY)
+        playerView.measure(widthSpec, heightSpec)
+        playerView.layout(0, 0, 1920, 1080)
+
+        val textureView = playerView.videoSurfaceView as? TextureView
+        assertNotNull("Expected TextureView surface from player_view_texture.xml", textureView)
+        val contentFrame = playerView.findViewById<AspectRatioFrameLayout>(
+            androidx.media3.ui.R.id.exo_content_frame
+        )
+        assertNotNull(contentFrame)
+        val subtitleView = playerView.subtitleView
+        assertNotNull(subtitleView)
+        val initialSubWidth = subtitleView!!.layoutParams.width
+        val initialSubHeight = subtitleView.layoutParams.height
+
+        // Apply Cinema zoom on a baked-bar 1920x1080 movie -> contentFrame stays strictly MATCH_PARENT
+        // (zero negative coordinates!) while TextureView receives exact 1.34x GPU Matrix.
+        val appliedSpec = VideoResizeEngine.applyToPlayerView(
+            playerView = playerView,
+            player = null,
+            mode = AspectRatioMode.CINEMA_ZOOM,
+            pinchZoomScale = 1.0f,
+            videoWidthHint = 1920,
+            videoHeightHint = 1080
+        )
+        assertEquals(VideoSurfaceBackend.TEXTURE_VIEW, appliedSpec.surfaceBackend)
+        assertTrue(appliedSpec.useMatchParent)
+        val lp = contentFrame!!.layoutParams as FrameLayout.LayoutParams
+        assertEquals(ViewGroup.LayoutParams.MATCH_PARENT, lp.width)
+        assertEquals(ViewGroup.LayoutParams.MATCH_PARENT, lp.height)
+        assertEquals(AspectRatioFrameLayout.RESIZE_MODE_FILL, contentFrame.resizeMode)
+
+        val matrix = Matrix()
+        textureView!!.getTransform(matrix)
+        val values = FloatArray(9)
+        matrix.getValues(values)
+        assertEquals(1.34f, values[Matrix.MSCALE_X], 0.005f)
+        assertEquals(1.34f, values[Matrix.MSCALE_Y], 0.005f)
+
+        // Subtitles remain completely unscaled inside PlayerView safe area
+        assertEquals(initialSubWidth, subtitleView.layoutParams.width)
+        assertEquals(initialSubHeight, subtitleView.layoutParams.height)
+    }
+
+    @Test
+    fun tvResizeControlPanel_selectsModesStepsZoomPresetsAndResets() {
+        var dismissed = false
+        composeTestRule.setContent {
+            CineStreamTheme {
+                var mode by remember { mutableStateOf(AspectRatioMode.FIT) }
+                var zoom by remember { mutableFloatStateOf(1.0f) }
+                val backend = VideoResizeEngine.resolveSurfaceBackend(mode = mode, customZoomScale = zoom)
+                val badge = VideoResizeEngine.formatAspectMetadataBadge(
+                    videoWidthPx = 1920,
+                    videoHeightPx = 800,
+                    backend = backend
+                )
+                TvResizeControlPanel(
+                    aspectRatioMode = mode,
+                    zoomScale = zoom,
+                    surfaceBackend = backend,
+                    metadataBadge = badge,
+                    onSelectMode = {
+                        mode = it
+                        zoom = 1.0f
+                    },
+                    onSetZoomScale = { zoom = it },
+                    onReset = {
+                        mode = AspectRatioMode.FIT
+                        zoom = 1.0f
+                    },
+                    onDismiss = { dismissed = true }
+                )
+            }
+        }
+
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("tv_resize_panel").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("tv_resize_metadata_badge").assertTextContains("1920×800 · 2.40:1 · Surface")
+        composeTestRule.onNodeWithTag("tv_resize_zoom_percent").assertTextContains("100%")
+
+        // Select Crop -> switches backend badge live to GPU Matrix
+        composeTestRule.onNodeWithTag("tv_resize_mode_ZOOM").performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("tv_resize_metadata_badge").assertTextContains("GPU Matrix", substring = true)
+
+        // Tap +5% zoom twice -> 110%
+        composeTestRule.onNodeWithTag("tv_resize_zoom_plus").performClick()
+        composeTestRule.onNodeWithTag("tv_resize_zoom_plus").performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("tv_resize_zoom_percent").assertTextContains("110%")
+
+        // Tap 145% quick preset
+        composeTestRule.onNodeWithTag("tv_resize_zoom_preset_145").performScrollTo().performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("tv_resize_zoom_percent").assertTextContains("145%")
+
+        // Tap Reset -> restores Fit + 100% + Surface
+        composeTestRule.onNodeWithTag("tv_resize_reset_button").performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("tv_resize_zoom_percent").assertTextContains("100%")
+        composeTestRule.onNodeWithTag("tv_resize_metadata_badge").assertTextContains("Surface", substring = true)
+
+        // Tap Done -> invokes dismiss
+        composeTestRule.onNodeWithTag("tv_resize_done_button").performClick()
+        composeTestRule.waitForIdle()
+        assertTrue(dismissed)
+    }
+
+    @Test
     fun tv16by9_allSixModesProduceExpectedLayoutSpecs() {
-        // 1920x1080 Android TV screen
+        // 1920x1080 Android TV screen (SurfaceView layout spec)
         val fit = VideoResizeEngine.computeSurfaceLayoutSpec(AspectRatioMode.FIT, 1920, 1080)
         assertEquals(AspectRatioFrameLayout.RESIZE_MODE_FIT, fit.resizeMode)
         assertEquals(C.VIDEO_SCALING_MODE_SCALE_TO_FIT, fit.videoScalingMode)
@@ -174,7 +461,7 @@ class VideoResizeEngineTest {
         val initialSubWidth = subtitleView!!.layoutParams.width
         val initialSubHeight = subtitleView.layoutParams.height
 
-        // Apply Cinema 1.33x Zoom on 1920x1080 TV PlayerView
+        // Apply Cinema 1.33x Zoom on 1920x1080 TV PlayerView (SurfaceView fallback)
         VideoResizeEngine.applyToPlayerView(
             playerView = playerView,
             player = null,
@@ -262,8 +549,8 @@ class VideoResizeEngineTest {
         composeTestRule.onNodeWithTag("cycle_aspect_test_btn").assertTextContains("Cinema")
         composeTestRule.onNodeWithText("1.33× zoom · removes letterbox bars").assertIsDisplayed()
 
-        // Verify v1.41 build metadata
-        assertEquals(41, BuildConfig.VERSION_CODE)
-        assertEquals("1.41", BuildConfig.VERSION_NAME)
+        // Verify v1.46 build metadata
+        assertEquals(51, BuildConfig.VERSION_CODE)
+        assertEquals("1.51", BuildConfig.VERSION_NAME)
     }
 }

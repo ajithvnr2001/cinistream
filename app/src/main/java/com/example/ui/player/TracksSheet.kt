@@ -89,6 +89,7 @@ import com.example.model.SleepTimerMode
 import com.example.model.SleepTimerUiState
 import com.example.model.TrackOption
 import com.example.player.AudioDelayMath
+import com.example.player.AutoSyncSnapshot
 import com.example.player.DecoderFallbackHelper
 import com.example.player.ExternalAudioUrlInspector
 import com.example.player.NetworkTransportMode
@@ -126,11 +127,21 @@ fun TracksSheet(
     onAdjustAudioDelay: (Long) -> Unit = {},
     onSetAudioDelay: ((Long) -> Unit)? = null,
     onResetAudioDelay: () -> Unit = {},
+    autoSyncSnapshot: AutoSyncSnapshot = AutoSyncSnapshot(),
+    autoSyncEnabled: Boolean = true,
+    onToggleAutoSyncEnabled: (Boolean) -> Unit = {},
+    onTriggerAutoSyncScan: () -> Unit = {},
+    onApplyAutoSyncToAudio: ((Long) -> Unit)? = null,
+    onApplyAutoSyncToSubtitles: ((Long) -> Unit)? = null,
+    onToggleProgressiveFpsDrift: () -> Unit = {},
+    onApplyBluetoothLipSyncPreset: () -> Unit = {},
     isTv: Boolean = false,
     backgroundAudioEnabled: Boolean = false,
     onToggleBackgroundAudio: (Boolean) -> Unit = {},
     statsForNerdsEnabled: Boolean = false,
     onToggleStatsForNerds: () -> Unit = {},
+    videoFreezeRecoveryCount: Int = 0,
+    onUnfreezeVideo: (() -> Unit)? = null,
     activeCdnIndex: Int = 1,
     totalCdnNodes: Int = 1,
     activeCdnHost: String = "",
@@ -417,6 +428,67 @@ fun TracksSheet(
                 }
             }
 
+            // Manual Unfreeze / Reset Video Surface & Decoder Action
+            if (onUnfreezeVideo != null) {
+                val hasRecoveredBefore = videoFreezeRecoveryCount > 0
+                val unfreezeAccent = if (hasRecoveredBefore) CinemaAmber else StreamCyan
+                Surface(
+                    onClick = onUnfreezeVideo,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .minimumInteractiveComponentSize()
+                        .tvFocusHighlight(shape = RoundedCornerShape(14.dp), focusedScale = 1.02f)
+                        .testTag("tracks_unfreeze_video_button"),
+                    shape = RoundedCornerShape(14.dp),
+                    color = unfreezeAccent.copy(alpha = 0.12f),
+                    border = BorderStroke(1.dp, unfreezeAccent.copy(alpha = 0.58f))
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Refresh,
+                            contentDescription = stringResource(R.string.cd_unfreeze_video),
+                            tint = unfreezeAccent,
+                            modifier = Modifier.size(22.dp)
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = stringResource(R.string.unfreeze_video_title),
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = if (hasRecoveredBefore) {
+                                    "Recovered ×$videoFreezeRecoveryCount this video · Flush surface & decoder"
+                                } else {
+                                    stringResource(R.string.unfreeze_video_subtitle)
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = unfreezeAccent
+                        ) {
+                            Text(
+                                text = stringResource(R.string.unfreeze_video_action),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = Color(0xFF0A0A0D),
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                            )
+                        }
+                    }
+                }
+            }
+
             // Real-Time Audio Delay Sync (Bluetooth / Soundbar Lip-Sync)
             Surface(
                 modifier = Modifier.fillMaxWidth(),
@@ -647,6 +719,28 @@ fun TracksSheet(
                                 onAdjustAudioDelay(targetMs - audioDelayMs)
                             }
                         }
+                    )
+
+                    AutoSyncAnalyzerPanel(
+                        snapshot = autoSyncSnapshot,
+                        currentAudioDelayMs = audioDelayMs,
+                        autoSyncEnabled = autoSyncEnabled,
+                        onToggleAutoSyncEnabled = onToggleAutoSyncEnabled,
+                        onScanNow = onTriggerAutoSyncScan,
+                        onApplyToAudio = { targetMs ->
+                            if (onApplyAutoSyncToAudio != null) {
+                                onApplyAutoSyncToAudio(targetMs)
+                            } else if (onSetAudioDelay != null) {
+                                onSetAudioDelay(targetMs)
+                            } else {
+                                onAdjustAudioDelay(targetMs - audioDelayMs)
+                            }
+                        },
+                        onApplyToSubtitles = { targetMs ->
+                            onApplyAutoSyncToSubtitles?.invoke(targetMs)
+                        },
+                        onToggleProgressiveFpsDrift = onToggleProgressiveFpsDrift,
+                        onApplyBluetoothPreset = onApplyBluetoothLipSyncPreset
                     )
                 }
             }

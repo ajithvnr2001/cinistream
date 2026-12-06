@@ -62,6 +62,53 @@ object CdnMirrorResolver {
     }
 
     /**
+     * Builds an ordered, deduplicated CDN mirror list with the currently active working URL placed
+     * first (when available), followed by the primary URL and remaining backup mirrors.
+     */
+    fun orderActiveMirrorFirst(
+        primaryUrl: String,
+        activeUrl: String? = null,
+        itemMirrors: List<String> = emptyList(),
+        playlistCdnMirrors: List<String> = emptyList()
+    ): List<String> {
+        val allCandidates = buildCandidateUrls(
+            primaryUrl = primaryUrl,
+            itemMirrors = itemMirrors,
+            playlistCdnMirrors = playlistCdnMirrors
+        )
+        val cleanActive = activeUrl?.trim().orEmpty()
+        if (cleanActive.isBlank() || !isHttpUrl(cleanActive)) {
+            return allCandidates
+        }
+        val ordered = LinkedHashSet<String>()
+        ordered.add(cleanActive)
+        ordered.addAll(allCandidates)
+        return ordered.toList()
+    }
+
+    /**
+     * Resolves the effective [StreamFormat] for a target CDN mirror URL.
+     *
+     * When failing over across mixed-format mirrors (e.g., an `.m3u8` primary paired with a direct
+     * MP4/MKV/extensionless debrid backup), re-detects the mirror's own format and avoids leaking
+     * Node 1's forced `HLS`/`M3U8` format onto an extensionless progressive mirror.
+     */
+    fun resolveMirrorStreamFormat(
+        targetUrl: String,
+        fallbackFormat: com.example.model.StreamFormat = com.example.model.StreamFormat.AUTO,
+        isFailoverSwitch: Boolean = false
+    ): com.example.model.StreamFormat {
+        val detected = MediaFormatDetector.detectFormat(targetUrl)
+        if (detected != com.example.model.StreamFormat.AUTO) {
+            return detected
+        }
+        if (isFailoverSwitch) {
+            return com.example.model.StreamFormat.AUTO
+        }
+        return fallbackFormat
+    }
+
+    /**
      * Combines a CDN mirror base origin (with optional base path prefix) and the original URL's
      * path + query string while preserving relative HLS structure.
      */

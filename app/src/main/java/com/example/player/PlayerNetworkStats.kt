@@ -49,10 +49,18 @@ data class PlayerNetworkStats(
     val prefetchHits: Long = 0L,
     val activeVideoDecoderName: String = "",
     val effectiveDecoderMode: VideoDecoderMode = VideoDecoderMode.AUTO,
+    val renderedVideoFps: Float = 0f,
+    val videoFreezeRecoveryCount: Int = 0,
+    val videoFreezeStatus: VideoFreezeStatus = VideoFreezeStatus.HEALTHY,
+    val videoFreezeStatusLabel: String = "OK",
+    val isVideoFreezeDetected: Boolean = false,
     val privateDnsMode: PrivateDnsMode = PrivateDnsMode.SYSTEM,
     val nordVpnActive: Boolean = false,
     val nordVpnServerHost: String = "",
     val systemVpnActive: Boolean = false,
+    val autoSyncSummary: String = "",
+    val avClockSkewMs: Long = 0L,
+    val audioOutputRouteLabel: String = "",
     val networkActivityHistoryKBps: List<Float> = emptyList(),
     val bufferHealthHistorySec: List<Float> = emptyList()
 )

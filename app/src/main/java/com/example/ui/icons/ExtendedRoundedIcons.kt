@@ -455,3 +455,21 @@ val Icons.Rounded.Visibility: ImageVector get() = _visibility
 val Icons.Rounded.VisibilityOff: ImageVector get() = _visibilityOff
 val Icons.Rounded.VpnKey: ImageVector get() = _vpnKey
 val Icons.Rounded.ZoomIn: ImageVector get() = _zoomIn
+
+private val _openWith by lazy {
+    roundedIcon(
+        "OpenWith",
+        "M10,9h4V6h3l-5,-5l-5,5h3V9zM9,10H6V7l-5,5l5,5v-3h3V10zM23,12l-5,-5v3h-3v4h3v3L23,12zM14,15h-4v3H7l5,5l5,-5h-3V15z"
+    )
+}
+
+private val _formatAlignCenter by lazy {
+    roundedIcon(
+        "FormatAlignCenter",
+        "M7,16c0,0.55 0.45,1 1,1h8c0.55,0 1,-0.45 1,-1s-0.45,-1 -1,-1H8C7.45,15 7,15.45 7,16zM4,21h16c0.55,0 1,-0.45 1,-1s-0.45,-1 -1,-1H4c-0.55,0 -1,0.45 -1,1S3.45,21 4,21zM4,13h16c0.55,0 1,-0.45 1,-1s-0.45,-1 -1,-1H4c-0.55,0 -1,0.45 -1,1S3.45,13 4,13zM7,8c0,0.55 0.45,1 1,1h8c0.55,0 1,-0.45 1,-1s-0.45,-1 -1,-1H8C7.45,7 7,7.45 7,8zM3,4c0,0.55 0.45,1 1,1h16c0.55,0 1,-0.45 1,-1s-0.45,-1 -1,-1H4C3.45,3 3,3.45 3,4z"
+    )
+}
+
+val Icons.Rounded.OpenWith: ImageVector get() = _openWith
+val Icons.Rounded.FormatAlignCenter: ImageVector get() = _formatAlignCenter
+

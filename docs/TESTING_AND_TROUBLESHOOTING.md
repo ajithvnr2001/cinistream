@@ -1,19 +1,37 @@
-# Testing & Troubleshooting Playbook (v1.41)
+# Testing & Troubleshooting Playbook (v1.51)
 
-This document covers CineStream v1.41's **160-test automated JVM & Robolectric test suite (23 suites)**, how to read every indicator in **Stats for Nerds**, and actionable troubleshooting playbooks.
+This document covers CineStream v1.51's **213-test automated JVM & Robolectric test suite (29 suites)**, how to read every indicator in **Stats for Nerds**, and actionable troubleshooting playbooks.
 
 ---
 
-## 1. Automated Test Suite (160 Tests Across 23 Suites)
+## 1. Automated Test Suite (213 Tests Across 29 Suites)
 
-CineStream uses **JUnit 4**, **Robolectric (`4.16.1`)**, and **Jetpack Compose UI Test (`createComposeRule`)** so pure engines, HTTP/API flows, Room/DataStore logic, offline downloads, external audio pipelines, `VideoResizeEngine` surface layout math, and Compose UI/TV focus interactions verify rapidly on the JVM without an emulator.
+CineStream uses **JUnit 4**, **Robolectric (`4.16.1`)**, and **Jetpack Compose UI Test (`createComposeRule`)** so pure engines, HTTP/API flows, Room/DataStore logic, offline downloads, direct signed-CDN & Multi-CDN failover, external audio pipelines, **v1.51 `VideoFreezeWatchdog`** (3s silent freeze, 0.5 fps slideshow choke, callback-masked drop-choke, 6s buffered decoder deadlock, forward keyframe hop, 3-tier HW→FFmpeg escalation, 90s/seek budget forgiveness & manual Unfreeze UI), **v1.49–v1.50 `AutoSyncEngine` / `MkvSyncInspector` / `SpeechVadAudioProcessor` / `AutoSyncAlertPolicy`** (EBML/Matroska FPS drift, PCM VAD speech-to-subtitle cross-correlation, embedded subtitle shifting, persistent ON/OFF toggle & non-sticky 6s banner), **v1.48 `MainActivityLaunchTest`** (API 24/28 Leanback TV/36 cold-launch safety), `SubtitlePlacementEngine`, `VideoResizeEngine`, Netflix-style transport & `AudioQualitySheet`, and Compose UI/TV focus interactions verify rapidly on the JVM without an emulator.
 
 ### Running Tests
 ```bash
-# Run all 160 unit & Robolectric UI tests across 23 suites
+# Run all 213 unit & Robolectric UI tests across 29 suites
 gradle :app:testDebugUnitTest
 
-# Run Android TV & Mobile VideoResizeEngine, Cinema 1.33x Zoom, PlayerView exo_content_frame & HUD tests (6 tests)
+# Run v1.51 Video Freeze Watchdog (slideshow, drop-choke, buffered deadlock, 3-tier recovery, forgiveness & UI — 13 tests)
+gradle :app:testDebugUnitTest --tests "com.example.VideoFreezeWatchdogTest"
+
+# Run v1.49-v1.50 Auto-Sync Detector (MKV EBML audit, PCM VAD correlation, embedded subtitle shift & AlertPolicy — 7 tests)
+gradle :app:testDebugUnitTest --tests "com.example.AutoSyncEngineTest"
+
+# Run v1.48 Cold-Launch Safety tests (API 24, API 28 Android 9 Leanback TV w/ persisted state & API 36 — 4 tests)
+gradle :app:testDebugUnitTest --tests "com.example.MainActivityLaunchTest"
+
+# Run Subtitle Anywhere Placement (9-zone + X/Y + Alignment), Dual Text/Box Opacity & Non-Dimming Position Panel tests (8 tests)
+gradle :app:testDebugUnitTest --tests "com.example.SubtitlePlacementOpacityTest"
+
+# Run Netflix-Style Center Transport, Cumulative Seek HUD, Prev/Next Playlist & Unified Audio/Subtitles/Resolution Sheet tests (9 tests)
+gradle :app:testDebugUnitTest --tests "com.example.NetflixPlayerControlsTest"
+
+# Run Direct Signed CDN (TorBox 64KB Range probe, 4x->1x strict-206/429 fallback, StatFs >8GB, Content-Disposition MKV) & Multi-CDN failover tests (8 tests)
+gradle :app:testDebugUnitTest --tests "com.example.DirectCdnAndMultiCdnDownloadTest"
+
+# Run Auto SurfaceView/TextureView VideoResizeEngine, GPU Matrix, Smart Cinema, TV Resize & Zoom Bar & Subtitle-Safe tests (10 tests)
 gradle :app:testDebugUnitTest --tests "com.example.VideoResizeEngineTest"
 
 # Run External Audio URLs, Unbounded ±60 min Sync, JSON Playlist Auto-Audio & Web Remote tests (10 tests)
@@ -61,12 +79,18 @@ gradle :app:testDebugUnitTest --tests "com.example.PrivateDnsAndNordVpnTest"
 | `AudioBoostAndOptimizationTest.kt` | 15 | `AudioBoostMath` (0–200% / +20 dB), heap-capped `LoadControl` (`1.25s` TTFF / `3.5s` rebuffer), `largeHeap`, HTTP/2 pool, `FastDnsResolver`, `FastStreamingLoadErrorHandlingPolicy`, `MediaEdgeCache` TV RAM-Direct, `ParallelPrefetchEngine` (resume-aware `#EXTINF` HLS jump, `#EXT-X-MAP`/`#EXT-X-KEY` warm-up, zero-wait chunk 0 streaming + lazy `256 KB` `206 Range` lookahead, extensionless signed-CDN detection, isolated `4 MB` external audio HLS config), `StreamingNetworkEngine.prewarmMediaManifest()` debounce, `QuicThroughputWatchdog`, and `TracksSheet` UI. |
 | `JsonPlaylistAndImdbTest.kt` | 11 | Unified Movie + Series JSON parsing, flat episodes, header inheritance, `CdnMirrorResolver` swaps & cache rules, `ImdbMetadataClient`, `SeriesDetailSheet`, `JsonPlaylistSheet`, and `TracksSheet` CDN controls. |
 | `ExternalAudioUrlSyncTest.kt` | 10 | `ExternalAudioMediaSource` (`AudioOnlyFilteringMediaSource` + `ExternalAudioSyncMediaSource` track stripping & timeline-safe PTS shifting), `AudioDelayMath` unbounded `±60 min` parsing (`ms`/`s`/`m`/`mm:ss`), `PlaylistAudioResolver` (`default: true` / implicit first / all `default: false` / deduplication / `delayMs` clamping), `JsonPlaylistParser` array/object/shorthand `audios` parsing on Movies, Collections & Series (including `eg-playlist-v3.json`), `LocalWebRemoteServer` `load_audio`, `TracksSheet` external audio URL composer + sync UI, and `BuildConfig` v1.41. |
-| `VideoResizeEngineTest.kt` | 6 | `VideoResizeEngine` 6-mode layout calculations on 16:9 Android TV (`1920×1080`) & 20:9 Mobile (`2400×1080`), Cinema 1.33× zoom (`2554×1436`), forced 16:9 & 4:3 (`1440×1080`) pixel boxes, PiP `FIT`/`MATCH_PARENT` override, smart TV HUD hint (`Matches screen · press again for Cinema 1.33×`), real Robolectric `PlayerView` verifying `exo_content_frame` resizes while `subtitleView` remains unclipped, Compose `AspectRatioHudBadge` & 6-mode cycle UI, and `BuildConfig` v1.41. |
+| `NetflixPlayerControlsTest.kt` | 9 | `SeekAccumulationState` same-direction stacking & reversal reset, `PlaylistTransportResolver` & `findPreviousEpisode`/`findPreviousCollectionMovie` across Series/Collections/M3U/standalone, `AudioQualityBadgeFormatter` (`EN · 1080p`, `EN · CC · 1080p`, `EN · 4K`, `EXT · 720p`, `Audio · CC · HD`), `NetflixCenterTransport` dynamic seek-interval icons (`15s`/`30s`), buffering-safe interactivity + orbiting progress ring, narrow 320dp portrait 5-button layout fit, `NetflixSideSeekHud` cumulative counter, `PlayerBottomBar` combined pill (`EN · CC · 1080p`), `AudioQualitySheetContent` side-by-side Audio + Subtitles (`Off`, tracks, empty-state hint, `Import & Style` handoff) & Resolution landscape selection/scrolling, and `BuildConfig` v1.44. |
+| `DirectCdnAndMultiCdnDownloadTest.kt` | 8 | `DownloadDiagnostics` (`Content-Disposition` RFC 5987 & MIME sniffing, dynamic `StatFs` > 8 GB storage validation, plain-English HTTP/multi-mirror error classification), `CdnMirrorResolver` active-mirror-first ordering & mixed-format failover resolution, live local `HttpServer` bounded `64 KB` `Range` probing on TorBox JWT links, `4× → 1×` automatic fallback on `HTTP 429` & non-206 `HTTP 200` without corruption, Multi-CDN HLS inspection & mixed HLS→MKV download failover, and fail-fast insufficient storage handling. |
+| `VideoResizeEngineTest.kt` | 10 | `VideoResizeEngine.resolveSurfaceBackend` auto `SurfaceView` ↔ `TextureView` switching (HW Fit, active modes, zoom `>1.01×`, FFmpeg SW, PiP), `computeTextureTransformSpec` GPU Matrix math across native `2.40:1`, baked `2.39:1`-in-`16:9`, `4:3`, non-square SAR, and `100%–160%` TV zoom, real inflated `player_view_texture.xml` `TextureView` matrix + unclipped `SubtitleView`, `TvResizeControlPanel` mode/zoom/preset/reset UI, legacy `SurfaceView` layout specs, smart TV HUD hint, and `BuildConfig` v1.46. |
+| `SubtitlePlacementOpacityTest.kt` | 8 | `SubtitlePlacementEngine` 9-zone preset anchor/alignment/safe-width math, fine `(X%, Y%)` nudging & `CUSTOM` clamping, independent Text (`20%–100%` + proportional shadow) & Background Box (`0%–100%`) ARGB opacity blending, text/bitmap PGS cue transformation + live preview fallback, auto-flip floating bar & dual-subtitle collision avoidance, `SubtitlePrefsRepository` DataStore persistence round-trip, `SubtitlePositionPanel` UI, `AudioQualitySheet` shortcut, and `BuildConfig` v1.51. |
+| `VideoFreezeWatchdogTest.kt` | 13 | `VideoFreezeWatchdog` 3s silent freeze detection, 0.5 fps stray-frame slideshow detection, callback-masked drop-choke detection, 6s buffered decoder deadlock detector (ignoring low-buffer network stalls), 3-tier recovery escalation (`SOFT_SURFACE_RESYNC` → `HARD_HARDWARE_RESET` → `FALLBACK_TO_SOFTWARE` → `SOFTWARE_HARD_RESET` → `EXHAUSTED` loop guard), false-positive guards, 90s healthy playback & user-seek consecutive budget forgiveness, `computeRecoveryResumePositionMs` VOD/EOF/live forward keyframe nudge math, dual-signal rendered FPS, Stats for Nerds Video Health + Unfreeze pill UI, More Options Unfreeze Video card UI, and `BuildConfig` v1.51. |
+| `AutoSyncEngineTest.kt` | 7 | `MkvSyncInspector` EBML/Matroska binary parsing (`24.000 vs 23.976 fps` + `25.000 PAL` + track duration mismatch), `SpeechVadAudioProcessor` zero-alloc 50 ms speech-band RMS & passthrough bypass, `AutoSyncEngine` speech-to-subtitle cross-correlation, `AudioSyncMediaSource` embedded `C.TRACK_TYPE_TEXT` subtitle shifting, `AutoSyncAlertPolicy` strict non-sticky banner gating & persistent ON/OFF toggle, and `BuildConfig` v1.51. |
+| `MainActivityLaunchTest.kt` | 4 | Cold-launch safety & async startup drain across API 36 phone, API 28 Android 9 phone/box, API 28 Android 9 Leanback TV with seeded persisted v46 DataStore + Room v4 state, and API 24 minSdk (verifies zero uncaught background thread exceptions or fatal logs). |
 | `DecoderFallbackTest.kt` | 6 | Qualcomm HEVC detection, `.low_latency` exclusion, `SmartMediaCodecSelector` FFmpeg delegation, H.264/lower-res track fallback, `PlayerErrorCard` actions, and `PlayerStatsCard` decoder telemetry. |
 | `MultiAccountWebDavTest.kt` | 6 | Room v4 multi-account persistence on identical WebDAV URLs (`upsert`/`update`/`deleteById`), strict HTTP(S) normalization, byte-for-byte special-character UTF-8 Basic Auth, bracket/space href encoding, live local `HttpServer` `PROPFIND` `301` redirect + cross-origin `302` `Authorization` stripping + sibling `.srt` discovery + `testConnection()`, and `LocalNetworkSheet` TorBox preset / edit / quick switcher UI. |
 | `HlsSubtitleTranscodingTest.kt` | 6 | `SubtitleMediaSourceBuilder` `ProgressiveMediaSource` + `SubtitleExtractor` wrapping for SRT/VTT/ASS/TTML, CEA-608 fallback, `application/x-media3-cues` cue sample verification, local sidecar file merging, and `formatSubtitleCodecLabel()`. |
 | `MovieCollectionsTest.kt` | 6 | Explicit `"type": "collection"` (`movies[]`) and flat `"collection"` tag auto-grouping (`part`/`order` sorting), `eg-playlist-v2.json` & `eg-playlist-v3.json` validation, per-movie IMDb enrichment preservation, Global Search collection-film preservation (including `externalAudios`), and `CollectionDetailSheet` UI (zero `S/E` labels, Play/Resume Next, per-film downloads). |
-| `BrightnessControlTest.kt` | 5 | `PlayerGestureMath` TV brightness clamping (`10%–150%`) + dim/boost overlay alphas, mobile vertical `BrightnessHudOverlay` gauge geometry (`height > width`), Android TV `PlayerTopBar` brightness pill placement immediately next to `Sub`, and `TvBrightnessControlPanel` (`−`/`+`/presets/reset/done). |
+| `BrightnessControlTest.kt` | 5 | `PlayerGestureMath` TV brightness clamping (`10%–150%`) + dim/boost overlay alphas, mobile vertical `BrightnessHudOverlay` gauge geometry (`height > width`), Android TV `PlayerTopBar` brightness pill placement before `Stats` (with standalone top `Sub` chip removed), and `TvBrightnessControlPanel` (`−`/`+`/presets/reset/done). |
 | `AudioSyncNumericInputTest.kt` | 5 | `AudioDelayMath.parseDelayInputMs` (`ms`/`s`/`m` units, decimals, inline suffixes, clamping `-3,600,000..+3,600,000 ms`, invalid rejection) and `TracksSheet` & `SubtitleSheet` numeric input + `±` sign toggle UI. |
 | `HlsAudioSyncSampleStreamTest.kt` | 4 | `AudioOffsetSampleStream` bidirectional PTS shifting & sub-zero drop, `skipData` reverse translation, `AudioSyncMediaPeriod` audio-only wrapping + unwrap/rewrap on track switch, `discardBuffer` protection, negative-delay `getBufferedPositionUs` prefetch preservation, and `computeRealignSeekPositionMs`. |
 | `LocalFilePickerTest.kt` | 4 | Zero-permission SAF local video, M3U, JSON, and subtitle picker URI handling. |
@@ -77,7 +101,7 @@ gradle :app:testDebugUnitTest --tests "com.example.PrivateDnsAndNordVpnTest"
 | `FocusHighlightRobolectricTest.kt` | 2 | Android TV `tvFocusHighlight` focus ring and scale behavior. |
 | `ExampleRobolectricTest.kt` | 1 | App name resource verification (`CineStream`). |
 | `ExampleUnitTest.kt` | 1 | Baseline JVM sanity check. |
-| **Total** | **160** | **100% passing on local JVM (`gradle :app:testDebugUnitTest`).** |
+| **Total** | **213** | **100% passing on local JVM (`gradle :app:testDebugUnitTest`).** |
 
 ---
 
@@ -96,6 +120,8 @@ Toggle **Stats for Nerds** from **Tracks → Stats for Nerds** during playback (
 | **CDN / Cache** | Active mirror (`Node 1/3`), **`RAM Direct`** (TV) or `Edge used / 128 MB` (Mobile), and **`2×`/`3× Prefetch (hit%)`**. |
 | **Video / Codecs** | Resolution, FPS, video bitrate, and audio codec/channels/sample rate (`Stereo` preferred on TV). |
 | **Decoder** | Active engine (`HW · c2.*` / `SW · FFmpeg`) + queueing mode (`Async` / `Sync`). |
+| **Video Health** | Live rendered FPS, freeze watchdog state (`OK · 24 fps`, `Frozen 2.1s`, `Recovering…`, `Recovered ×1`), and 1-tap **Unfreeze** pill. |
+| **Auto-Sync / Route** | Live Auto-Sync status (`Off`, `In Sync`, `Sync Drift Detected`, `Track Mismatch Detected`), live A/V clock skew (`ms`), and active audio output route (`HDMI`, `Bluetooth A2DP`, `Speaker`, etc.). |
 | **Dropped** | Total drops + rolling `drops/sec` + diagnosis: **Healthy**, **Seek Burst**, **Stream PTS / Re-Sync** (URL-side), or **SW CPU Load** (player-side). |
 
 ---
@@ -143,8 +169,17 @@ Toggle **Stats for Nerds** from **Tracks → Stats for Nerds** during playback (
 ### 10. Phone-to-TV Web Remote Cannot Connect
 - Confirm both phone and Android TV are on the same local Wi-Fi subnet (disable AP/client isolation on guest routers), scan the QR code or type the displayed `http://<lan-ip>:<port>` URL, and enter the current 6-digit session PIN.
 
-### 11. Black Bars on Android TV Movies or Stretched/Squished Video (v1.41)
-- **Top & Bottom Black Bars on a 16:9 TV:** Many 2.39:1 widescreen movies are encoded inside a `1920×1080` or `3840×2160` 16:9 frame with hardcoded black bars, so **`Crop`** matches the 16:9 frame. Press the **Resize / Aspect** pill once more to select **`Cinema`** (`1.33×` hardware-safe `exo_content_frame` zoom), which fills the entire TV screen while keeping subtitles unclipped inside the bottom TV safe area.
-- **Mis-Flagged Anamorphic / Classic 4:3 Broadcasts:** Keep cycling the **Resize / Aspect** pill (`Fit → Crop → Cinema → Stretch → 16:9 → 4:3`) to force exact centered `16:9` or `4:3` geometry without Media3 reverting it on video size callbacks.
+### 11. Black Bars on Android TV Movies or Stretched/Squished Video (v1.45)
+- **Top & Bottom Black Bars on a 16:9 TV:** Press `OK` on the bottom **Resize / Aspect** pill to open the non-dimming **TV Resize & Zoom bar**, then select **`Cinema`** (or nudge fine zoom `100%–160%`). CineStream automatically switches onto a screen-bounded GPU-matrix `TextureView` that cannot be clamped by Android TV HWC overlays while keeping subtitles unclipped inside the bottom TV safe area.
+- **Mis-Flagged Anamorphic / Classic 4:3 Broadcasts:** Select **`16:9`** or **`4:3`** in the Resize bar to lock exact geometry across ABR changes and next-episode transitions.
+
+### 12. Video Frame Freezes While Audio Keeps Playing (or Stuck Buffering With Full Buffer) (v1.51)
+- **Automatic Recovery:** `VideoFreezeWatchdog` detects 0-frame freezes, `< 2 fps` stray-frame slideshows, and callback-masked drop-chokes within **3 seconds** (and buffered decoder deadlocks with `>= 5s` already buffered in RAM within **6 seconds**). It waits `140 ms` for a rebuilt video surface before resuming, hops forward (`NEXT_SYNC`) past the corrupt GOP, switches onto **`TextureView`** on Tier 2 to escape Android TV `SurfaceView` HWC deadlocks, and blocklists the hung HW codec (`lastKnownHwVideoDecoderName`) to switch to **Software FFmpeg** on Tier 3.
+- **Manual 1-Tap Unfreeze:** Open **Tracks → Unfreeze Video** (or tap **Unfreeze** in **Stats for Nerds**). If a hardware decoder was already stalled, manual Unfreeze escalates immediately onto **Software FFmpeg + TextureView** just ahead of the frozen frame.
+
+### 13. Auto-Sync Notifications or MKV / Lip-Sync Drift (v1.49–v1.50)
+- **Turning Auto-Sync Off or On:** Open **Tracks → Auto-Sync** or **Subtitles → Auto-Sync** and toggle **Auto-Sync Detector** OFF (or tap **Turn Off** on any alert banner). When OFF, background MKV header inspection and PCM speech VAD are completely disabled and persisted across restarts.
+- **Fixing Detected Drift:** When enabled, tap **Scan** or play dialogue with subtitles active; if reliable drift (`>= 500 ms` at `>= 80%` confidence) or an MKV `24.000 vs 23.976 fps` / track length mismatch is found, apply the 1-tap fix to Audio Delay, Embedded/External Subtitle Sync, or 24↔23.976 fps playback speed.
+
 
 

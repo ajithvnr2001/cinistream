@@ -130,39 +130,6 @@ fun UpNextCountdownCard(
 }
 
 @Composable
-fun SkipIntroButton(
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    Surface(
-        onClick = onClick,
-        modifier = modifier.testTag("skip_intro_button"),
-        shape = RoundedCornerShape(10.dp),
-        color = ObsidianSurface.copy(alpha = 0.90f),
-        border = BorderStroke(0.75.dp, CinemaAmber.copy(alpha = 0.65f)),
-        shadowElevation = 6.dp
-    ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            Icon(
-                imageVector = Icons.Rounded.SkipNext,
-                contentDescription = stringResource(R.string.cd_skip_intro),
-                tint = CinemaAmber,
-                modifier = Modifier.size(18.dp)
-            )
-            Text(
-                text = stringResource(R.string.skip_intro_label),
-                style = MaterialTheme.typography.labelLarge,
-                color = MaterialTheme.colorScheme.onSurface
-            )
-        }
-    }
-}
-
-@Composable
 fun Hold2xSpeedPill(
     modifier: Modifier = Modifier
 ) {
@@ -195,18 +162,22 @@ fun Hold2xSpeedPill(
 @Composable
 fun DualSubtitleOverlay(
     text: String,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    textOpacityPercent: Int = 100,
+    bgOpacityPercent: Int = 70
 ) {
+    val textAlpha = (textOpacityPercent.coerceIn(20, 100) / 100f)
+    val bgAlpha = (bgOpacityPercent.coerceIn(0, 100) / 100f)
     Box(
         modifier = modifier
             .padding(horizontal = 24.dp)
-            .background(Color(0xBF09090B), RoundedCornerShape(6.dp))
+            .background(Color(0xFF09090B).copy(alpha = bgAlpha), RoundedCornerShape(6.dp))
             .padding(horizontal = 12.dp, vertical = 5.dp)
             .testTag("dual_subtitle_overlay")
     ) {
         Text(
             text = text,
-            color = CinemaAmberBright,
+            color = CinemaAmberBright.copy(alpha = textAlpha),
             fontSize = 15.sp,
             fontWeight = FontWeight.Medium,
             textAlign = TextAlign.Center,

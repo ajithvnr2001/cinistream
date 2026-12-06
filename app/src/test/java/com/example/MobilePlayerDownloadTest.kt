@@ -86,14 +86,12 @@ class MobilePlayerDownloadTest {
                         isTv = false,
                         tvOverscanHorizontal = 12.dp,
                         tvOverscanVertical = 10.dp,
-                        subButtonFocusRequester = remember { FocusRequester() },
                         statsButtonFocusRequester = remember { FocusRequester() },
                         episodesButtonFocusRequester = remember { FocusRequester() },
                         jsonButtonFocusRequester = remember { FocusRequester() },
                         m3uButtonFocusRequester = remember { FocusRequester() },
                         tracksButtonFocusRequester = remember { FocusRequester() },
                         onBack = {},
-                        onOpenSubtitles = {},
                         onToggleStatsForNerds = {},
                         onOpenSeriesEpisodes = {},
                         onOpenJsonCatalog = {},
@@ -113,15 +111,11 @@ class MobilePlayerDownloadTest {
             }
         }
 
-        // 1. Default state: Download pill sits right next to Sub inside 360dp width without horizontal clipping
+        // 1. Default state: Top-bar Sub chip removed (moved under Audio in bottom sheet); Download pill fits cleanly inside 360dp portrait width
         composeRule.onNodeWithTag("player_mobile_action_strip").assertIsDisplayed()
-        val subBounds = composeRule.onNodeWithTag("player_subtitles_button").assertIsDisplayed().getUnclippedBoundsInRoot()
+        composeRule.onNodeWithTag("player_subtitles_button").assertDoesNotExist()
         val downloadNode = composeRule.onNodeWithTag("player_download_button").assertIsDisplayed()
         val dlBounds = downloadNode.getUnclippedBoundsInRoot()
-        assertTrue(
-            "Download pill (${dlBounds.left}) should sit to the right of Sub (${subBounds.right})",
-            dlBounds.left >= subBounds.right
-        )
         assertTrue(
             "Download pill right edge (${dlBounds.right}) must fit within 360dp portrait width without clipping",
             dlBounds.right <= 360.dp
@@ -212,14 +206,12 @@ class MobilePlayerDownloadTest {
                     isTv = tvMode,
                     tvOverscanHorizontal = 12.dp,
                     tvOverscanVertical = 10.dp,
-                    subButtonFocusRequester = remember { FocusRequester() },
                     statsButtonFocusRequester = remember { FocusRequester() },
                     episodesButtonFocusRequester = remember { FocusRequester() },
                     jsonButtonFocusRequester = remember { FocusRequester() },
                     m3uButtonFocusRequester = remember { FocusRequester() },
                     tracksButtonFocusRequester = remember { FocusRequester() },
                     onBack = {},
-                    onOpenSubtitles = {},
                     onToggleStatsForNerds = {},
                     onOpenSeriesEpisodes = {},
                     onOpenJsonCatalog = {},
@@ -1682,7 +1674,7 @@ class MobilePlayerDownloadTest {
         assertEquals("", OfflineDownloadManager.formatSpeed(0L))
         assertEquals("512 KB/s", OfflineDownloadManager.formatSpeed(512L * 1024L))
         assertEquals("12.5 MB/s", OfflineDownloadManager.formatSpeed((12.5 * 1024 * 1024).toLong()))
-        assertEquals(41, BuildConfig.VERSION_CODE)
-        assertEquals("1.41", BuildConfig.VERSION_NAME)
+        assertEquals(51, BuildConfig.VERSION_CODE)
+        assertEquals("1.51", BuildConfig.VERSION_NAME)
     }
 }

@@ -31,7 +31,6 @@ import androidx.compose.material.icons.rounded.AspectRatio
 import androidx.compose.material.icons.rounded.Brightness6
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ErrorOutline
-import androidx.compose.material.icons.rounded.Forward10
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Headphones
 import androidx.compose.material.icons.rounded.Lock
@@ -44,11 +43,9 @@ import androidx.compose.material.icons.rounded.PictureInPictureAlt
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.PlaylistPlay
 import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.Replay10
 import androidx.compose.material.icons.rounded.ScreenRotation
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.Speed
-import androidx.compose.material.icons.rounded.Subtitles
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.Tv
 import androidx.compose.material.icons.rounded.VideoLibrary
@@ -77,6 +74,8 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -96,6 +95,7 @@ import com.example.player.AudioBoostMath
 import com.example.player.OfflineDownloadManager
 import com.example.player.PlaybackProgressState
 import com.example.player.VideoDecoderMode
+import com.example.player.VideoResizeEngine
 import com.example.ui.components.FormatBadge
 import com.example.ui.components.formatDuration
 import com.example.ui.components.tvFocusHighlight
@@ -170,14 +170,12 @@ internal fun PlayerTopBar(
     backgroundAudioEnabled: Boolean = false,
     tvOverscanHorizontal: Dp,
     tvOverscanVertical: Dp,
-    subButtonFocusRequester: FocusRequester,
     statsButtonFocusRequester: FocusRequester,
     episodesButtonFocusRequester: FocusRequester,
     jsonButtonFocusRequester: FocusRequester,
     m3uButtonFocusRequester: FocusRequester,
     tracksButtonFocusRequester: FocusRequester,
     onBack: () -> Unit,
-    onOpenSubtitles: () -> Unit,
     onToggleStatsForNerds: () -> Unit,
     onOpenSeriesEpisodes: () -> Unit,
     onOpenJsonCatalog: () -> Unit,
@@ -321,7 +319,7 @@ internal fun PlayerTopBar(
                     }
                 }
 
-                // Row 2 (Mobile): Horizontally scrollable quick-action strip so Sub, Download,
+                // Row 2 (Mobile): Horizontally scrollable quick-action strip so Download,
                 // Stats, Episodes, Favorite, BG Audio, and PiP never clip off-screen on portrait phones.
                 Row(
                     modifier = Modifier
@@ -331,38 +329,6 @@ internal fun PlayerTopBar(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    val subTint = if (hasActiveSubtitles) SubtitleEmerald else Color.White
-                    Surface(
-                        onClick = onOpenSubtitles,
-                        shape = RoundedCornerShape(12.dp),
-                        color = if (hasActiveSubtitles) SubtitleEmerald.copy(alpha = 0.24f) else Color.White.copy(alpha = 0.14f),
-                        border = BorderStroke(
-                            1.dp,
-                            if (hasActiveSubtitles) SubtitleEmerald else Color.White.copy(alpha = 0.22f)
-                        ),
-                        modifier = Modifier
-                            .minimumInteractiveComponentSize()
-                            .focusRequester(subButtonFocusRequester)
-                            .testTag("player_subtitles_button")
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Subtitles,
-                                contentDescription = stringResource(R.string.cd_subtitles),
-                                tint = subTint,
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Text(
-                                text = "Sub",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = subTint
-                            )
-                        }
-                    }
 
                     if (canDownload && onDownloadStream != null) {
                         val dlStatus = activeDownload?.status
@@ -646,7 +612,7 @@ internal fun PlayerTopBar(
                 }
             }
         } else {
-            // Android TV 10-foot single-row D-Pad header (preserves Sub -> Brightness -> Stats -> ... -> Tracks order)
+            // Android TV 10-foot single-row D-Pad header (Brightness -> Stats -> ... -> Tracks; Audio/Subtitles live in bottom pill)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -716,40 +682,6 @@ internal fun PlayerTopBar(
                                 color = StreamCyan
                             )
                         }
-                    }
-                }
-
-                val subTint = if (hasActiveSubtitles) SubtitleEmerald else Color.White
-                Surface(
-                    onClick = onOpenSubtitles,
-                    shape = RoundedCornerShape(12.dp),
-                    color = if (hasActiveSubtitles) SubtitleEmerald.copy(alpha = 0.24f) else Color.White.copy(alpha = 0.14f),
-                    border = BorderStroke(
-                        1.dp,
-                        if (hasActiveSubtitles) SubtitleEmerald else Color.White.copy(alpha = 0.22f)
-                    ),
-                    modifier = Modifier
-                        .minimumInteractiveComponentSize()
-                        .focusRequester(subButtonFocusRequester)
-                        .tvFocusHighlight(shape = RoundedCornerShape(12.dp))
-                        .testTag("player_subtitles_button")
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Subtitles,
-                            contentDescription = stringResource(R.string.cd_subtitles),
-                            tint = subTint,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Text(
-                            text = "Sub",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = subTint
-                        )
                     }
                 }
 
@@ -955,85 +887,6 @@ internal fun PlayerTopBar(
     }
 }
 
-@Composable
-internal fun PlayerCenterTransport(
-    isPlaying: Boolean,
-    playPauseFocusRequester: FocusRequester,
-    onRewind10s: () -> Unit,
-    onTogglePlayPause: () -> Unit,
-    onForward10s: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    Row(
-        modifier = modifier,
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(32.dp)
-    ) {
-        Surface(
-            onClick = onRewind10s,
-            shape = CircleShape,
-            color = Color.Black.copy(alpha = 0.55f),
-            modifier = Modifier
-                .size(56.dp)
-                .tvFocusHighlight(shape = CircleShape, focusedScale = 1.1f)
-                .testTag("player_rewind_button")
-        ) {
-            Box(contentAlignment = Alignment.Center) {
-                Icon(
-                    imageVector = Icons.Rounded.Replay10,
-                    contentDescription = stringResource(R.string.cd_rewind),
-                    tint = Color.White,
-                    modifier = Modifier.size(30.dp)
-                )
-            }
-        }
-
-        Surface(
-            onClick = onTogglePlayPause,
-            shape = CircleShape,
-            color = CinemaAmber,
-            modifier = Modifier
-                .size(74.dp)
-                .focusRequester(playPauseFocusRequester)
-                .tvFocusHighlight(
-                    shape = CircleShape,
-                    borderColor = Color.White,
-                    borderWidth = 3.dp,
-                    focusedScale = 1.1f
-                )
-                .testTag("player_play_pause_button")
-        ) {
-            Box(contentAlignment = Alignment.Center) {
-                Icon(
-                    imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                    contentDescription = stringResource(R.string.cd_play_pause),
-                    tint = MaterialTheme.colorScheme.onPrimary,
-                    modifier = Modifier.size(40.dp)
-                )
-            }
-        }
-
-        Surface(
-            onClick = onForward10s,
-            shape = CircleShape,
-            color = Color.Black.copy(alpha = 0.55f),
-            modifier = Modifier
-                .size(56.dp)
-                .tvFocusHighlight(shape = CircleShape, focusedScale = 1.1f)
-                .testTag("player_forward_button")
-        ) {
-            Box(contentAlignment = Alignment.Center) {
-                Icon(
-                    imageVector = Icons.Rounded.Forward10,
-                    contentDescription = stringResource(R.string.cd_forward),
-                    tint = Color.White,
-                    modifier = Modifier.size(30.dp)
-                )
-            }
-        }
-    }
-}
-
 /**
  * Bottom controls bar isolating rapid 500ms [progressStateFlow] updates to ONLY the timestamp
  * label and [SelectableCinemaSeekBar] so [PlayerScreen] never recomposes on playback ticks.
@@ -1044,13 +897,18 @@ internal fun PlayerBottomBar(
     volumePercent: Int,
     playbackSpeed: Float,
     aspectRatioMode: AspectRatioMode,
+    zoomScale: Float = VideoResizeEngine.MIN_ZOOM_SCALE,
     hasNextEpisode: Boolean,
     isCollectionPlayback: Boolean = false,
     isTv: Boolean,
     showSpeedMenu: Boolean,
+    audioQualitySummary: AudioQualitySummary,
+    audioQualityButtonFocusRequester: FocusRequester,
     volumeButtonFocusRequester: FocusRequester,
     speedButtonFocusRequester: FocusRequester,
+    aspectButtonFocusRequester: FocusRequester = remember { FocusRequester() },
     seekBarFocusRequester: FocusRequester,
+    onOpenAudioQuality: () -> Unit,
     onPlayNextEpisode: () -> Unit,
     onOpenVolumeBoost: () -> Unit,
     onOpenSpeedMenu: () -> Unit,
@@ -1085,11 +943,68 @@ internal fun PlayerBottomBar(
                 // Isolated timestamp text subscriber
                 PlayerTimestampBadge(progressStateFlow = progressStateFlow)
 
-                // Quick Bottom Controls: Next Ep (Series), Sound Boost (200%), Speed, Aspect Ratio, (Rotate on Mobile)
+                Spacer(Modifier.width(8.dp))
+
+                // Quick Bottom Controls: Combined Audio & Resolution, Next Ep, Volume Boost, Speed, Aspect, (Rotate on Mobile)
                 Row(
+                    modifier = Modifier
+                        .weight(1f, fill = false)
+                        .horizontalScroll(rememberScrollState()),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
+                    val aqAccent = when {
+                        audioQualitySummary.hasActiveOverride -> CinemaAmber
+                        audioQualitySummary.hasActiveSubtitles -> SubtitleEmerald
+                        else -> StreamCyan
+                    }
+                    val aqContainerColor = when {
+                        audioQualitySummary.hasActiveOverride -> CinemaAmber.copy(alpha = 0.22f)
+                        audioQualitySummary.hasActiveSubtitles -> SubtitleEmerald.copy(alpha = 0.20f)
+                        else -> Color.White.copy(alpha = 0.14f)
+                    }
+                    val aqBorderColor = when {
+                        audioQualitySummary.hasActiveOverride -> CinemaAmber.copy(alpha = 0.72f)
+                        audioQualitySummary.hasActiveSubtitles -> SubtitleEmerald.copy(alpha = 0.68f)
+                        else -> Color.White.copy(alpha = 0.24f)
+                    }
+                    val aqLabelColor = when {
+                        audioQualitySummary.hasActiveOverride -> CinemaAmber
+                        audioQualitySummary.hasActiveSubtitles -> SubtitleEmerald
+                        else -> Color.White
+                    }
+                    val cdAudioQuality = stringResource(R.string.cd_audio_quality)
+                    Surface(
+                        onClick = onOpenAudioQuality,
+                        shape = RoundedCornerShape(10.dp),
+                        color = aqContainerColor,
+                        border = BorderStroke(1.dp, aqBorderColor),
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .focusRequester(audioQualityButtonFocusRequester)
+                            .tvFocusHighlight(shape = RoundedCornerShape(10.dp))
+                            .semantics { contentDescription = cdAudioQuality }
+                            .testTag("player_audio_quality_button")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            CombinedAudioQualityIcon(
+                                tint = aqLabelColor,
+                                accentTint = aqAccent,
+                                iconSize = 16.dp
+                            )
+                            Text(
+                                text = audioQualitySummary.combinedLabel,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = aqLabelColor,
+                                maxLines = 1
+                            )
+                        }
+                    }
+
                     if (hasNextEpisode) {
                         Surface(
                             onClick = onPlayNextEpisode,
@@ -1170,7 +1085,8 @@ internal fun PlayerBottomBar(
                         onSelectSpeed = onSelectSpeed
                     )
 
-                    val isCustomAspectActive = aspectRatioMode != AspectRatioMode.FIT
+                    val isCustomAspectActive = aspectRatioMode != AspectRatioMode.FIT || zoomScale > 1.01f
+                    val aspectPillLabel = VideoResizeEngine.formatAspectPillLabel(aspectRatioMode, zoomScale)
                     Surface(
                         onClick = onCycleAspectRatio,
                         shape = RoundedCornerShape(10.dp),
@@ -1186,6 +1102,7 @@ internal fun PlayerBottomBar(
                         },
                         modifier = Modifier
                             .minimumInteractiveComponentSize()
+                            .focusRequester(aspectButtonFocusRequester)
                             .tvFocusHighlight(shape = RoundedCornerShape(10.dp))
                             .testTag("player_aspect_button")
                     ) {
@@ -1201,9 +1118,10 @@ internal fun PlayerBottomBar(
                                 modifier = Modifier.size(16.dp)
                             )
                             Text(
-                                text = aspectRatioMode.label,
+                                text = aspectPillLabel,
                                 style = MaterialTheme.typography.labelMedium,
-                                color = if (isCustomAspectActive) CinemaAmber else Color.White
+                                color = if (isCustomAspectActive) CinemaAmber else Color.White,
+                                maxLines = 1
                             )
                         }
                     }

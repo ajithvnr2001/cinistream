@@ -108,16 +108,6 @@ class MainActivity : ComponentActivity() {
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
         )
 
-        if (!isTelevisionDevice) {
-            ContextCompat.registerReceiver(
-                this,
-                pipControlReceiver,
-                IntentFilter(ACTION_PIP_CONTROL),
-                ContextCompat.RECEIVER_NOT_EXPORTED
-            )
-            pipReceiverRegistered = true
-        }
-
         handleIncomingIntent(intent)
 
         setContent {
@@ -135,11 +125,39 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
-        if (pipReceiverRegistered) {
-            runCatching { unregisterReceiver(pipControlReceiver) }
-            pipReceiverRegistered = false
-        }
+        unregisterPipReceiverIfNeeded()
         super.onDestroy()
+    }
+
+    private fun registerPipReceiverIfNeeded() {
+        if (pipReceiverRegistered || isTelevisionDevice || Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        runCatching {
+            val filter = IntentFilter(ACTION_PIP_CONTROL)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                Api33ReceiverCompat.registerNotExported(this, pipControlReceiver, filter)
+            } else {
+                @Suppress("DEPRECATION", "UnspecifiedRegisterReceiverFlag")
+                registerReceiver(pipControlReceiver, filter)
+            }
+            pipReceiverRegistered = true
+        }
+    }
+
+    private fun unregisterPipReceiverIfNeeded() {
+        if (!pipReceiverRegistered) return
+        runCatching { unregisterReceiver(pipControlReceiver) }
+        pipReceiverRegistered = false
+    }
+
+    @RequiresApi(Build.VERSION_CODES.TIRAMISU)
+    private object Api33ReceiverCompat {
+        fun registerNotExported(
+            context: Context,
+            receiver: BroadcastReceiver,
+            filter: IntentFilter
+        ) {
+            context.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        }
     }
 
     override fun onUserLeaveHint() {
@@ -160,7 +178,10 @@ class MainActivity : ComponentActivity() {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
         isInPipModeState = isInPictureInPictureMode
         if (isInPictureInPictureMode) {
+            registerPipReceiverIfNeeded()
             updatePipParamsIfActive()
+        } else {
+            unregisterPipReceiverIfNeeded()
         }
     }
 
@@ -168,6 +189,7 @@ class MainActivity : ComponentActivity() {
         if (isTelevisionDevice || Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
         if (currentRoute != ROUTE_PLAYER || !viewModel.playerManager.hasLoadedMedia()) return
         if (!packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) return
+        registerPipReceiverIfNeeded()
         runCatching {
             enterPictureInPictureMode(buildPipParams(viewModel.playbackState.value))
         }
@@ -468,6 +490,7 @@ private fun CineStreamApp(
             val subtitleAppearance by viewModel.subtitleAppearance.collectAsStateWithLifecycle()
             val aspectRatioMode by viewModel.aspectRatioMode.collectAsStateWithLifecycle()
             val statsForNerdsEnabled by viewModel.statsForNerdsEnabled.collectAsStateWithLifecycle()
+            val autoSyncEnabled by viewModel.autoSyncEnabled.collectAsStateWithLifecycle()
             val networkPrivacyState by viewModel.networkPrivacyState.collectAsStateWithLifecycle()
             val backgroundAudioEnabled by viewModel.backgroundAudioEnabled.collectAsStateWithLifecycle()
             val episodeProgressMap by viewModel.episodeProgressMap.collectAsStateWithLifecycle()
@@ -519,6 +542,8 @@ private fun CineStreamApp(
                 playbackState = playbackState,
                 progressStateFlow = viewModel.playbackProgressState,
                 networkStatsFlow = viewModel.networkStats,
+                autoSyncStateFlow = viewModel.autoSyncState,
+                autoSyncEnabled = autoSyncEnabled,
                 statsForNerdsEnabled = statsForNerdsEnabled,
                 subtitleAppearance = subtitleAppearance,
                 aspectRatioMode = aspectRatioMode,
@@ -547,7 +572,11 @@ private fun CineStreamApp(
                 onSetSpeed = viewModel.playerManager::setPlaybackSpeed,
                 onSetVolumePercent = viewModel::setVolumePercent,
                 onToggleStatsForNerds = viewModel::toggleStatsForNerds,
+                onUnfreezeVideo = viewModel::unfreezeVideo,
+                onVideoSurfaceBackgrounded = viewModel::setVideoSurfaceBackgrounded,
+                onVideoSurfaceTransition = viewModel::notifyVideoSurfaceTransition,
                 onCycleAspectRatio = viewModel::cycleAspectRatio,
+                onSelectAspectRatioMode = viewModel::setAspectRatioMode,
                 onLoadSubtitleFile = viewModel::loadExternalSubtitleFileIntoPlayer,
                 onLoadSubtitleUrl = viewModel::loadExternalSubtitleUrlIntoPlayer,
                 onSelectSubtitleTrack = viewModel::selectSubtitleTrack,
@@ -558,6 +587,12 @@ private fun CineStreamApp(
                 onUpdateSubtitleSize = viewModel::updateSubtitleTextSize,
                 onUpdateSubtitleColor = viewModel::updateSubtitleColor,
                 onUpdateSubtitleBg = viewModel::updateSubtitleBg,
+                onUpdateSubtitlePositionPreset = viewModel::updateSubtitlePositionPreset,
+                onUpdateSubtitlePositionXY = viewModel::updateSubtitlePositionXY,
+                onUpdateSubtitleHorizontalAlign = viewModel::updateSubtitleHorizontalAlign,
+                onUpdateSubtitleTextOpacity = viewModel::updateSubtitleTextOpacity,
+                onUpdateSubtitleBgOpacity = viewModel::updateSubtitleBgOpacity,
+                onResetSubtitlePlacementAndOpacity = viewModel::resetSubtitlePlacementAndOpacity,
                 onSelectVideoTrack = viewModel::selectVideoTrack,
                 onSelectAudioTrack = viewModel::selectAudioTrack,
                 isLoadingExternalAudio = uiState.isLoadingExternalAudio,
@@ -574,6 +609,7 @@ private fun CineStreamApp(
                 onSelectSeriesEpisode = viewModel::playSeriesEpisode,
                 onSelectCollectionMovie = viewModel::playCollectionMovie,
                 onDownloadCollectionMovie = if (!isTvDevice) viewModel::downloadCollectionMovie else null,
+                onPlayPreviousEpisode = viewModel::playPreviousEpisode,
                 onPlayNextEpisode = viewModel::playNextEpisode,
                 onSwitchCdnMirror = viewModel::switchToNextCdnMirror,
                 onClearEdgeCache = viewModel::clearMediaEdgeCache,
@@ -593,6 +629,13 @@ private fun CineStreamApp(
                 onAdjustAudioDelay = viewModel::adjustAudioDelay,
                 onSetAudioDelay = viewModel::setAudioDelay,
                 onResetAudioDelay = viewModel::resetAudioDelay,
+                onRecordSubtitleCueState = viewModel::recordSubtitleCueState,
+                onToggleAutoSyncEnabled = viewModel::setAutoSyncEnabled,
+                onTriggerAutoSyncScan = viewModel::triggerAutoSyncScan,
+                onApplyAutoSyncToAudio = viewModel::applyAutoSyncToAudio,
+                onApplyAutoSyncToSubtitles = viewModel::applyAutoSyncToSubtitles,
+                onToggleProgressiveFpsDriftFix = viewModel::toggleProgressiveFpsDriftFix,
+                onApplyBluetoothLipSyncPreset = viewModel::applyBluetoothLipSyncPreset,
                 onPersistProgressOnly = viewModel::persistCurrentPosition,
                 seekIntervalSeconds = seekIntervalSeconds,
                 onSelectSeekInterval = viewModel::setSeekIntervalSeconds,
@@ -614,7 +657,6 @@ private fun CineStreamApp(
                 onPlayUpNextNow = viewModel::playUpNextNow,
                 onDismissUpNext = { viewModel.dismissUpNextCountdown() },
                 onSetTemporaryFastForward = viewModel::setTemporaryFastForward,
-                onSkipIntro = viewModel::skipIntro,
                 isFavorited = isActiveFavorited,
                 onToggleFavorite = viewModel::toggleFavoriteActiveSession,
                 activeDownload = activeDownload,
@@ -745,9 +787,11 @@ private fun CineStreamApp(
     if (showDownloadsSheet) {
         val downloads by viewModel.offlineDownloads.collectAsStateWithLifecycle()
         val downloadSpeeds by viewModel.downloadSpeeds.collectAsStateWithLifecycle()
+        val downloadMeta by viewModel.downloadMeta.collectAsStateWithLifecycle()
         DownloadsSheet(
             downloads = downloads,
             downloadSpeeds = downloadSpeeds,
+            downloadMeta = downloadMeta,
             onPlayDownload = { entity ->
                 showDownloadsSheet = false
                 viewModel.playOfflineDownload(entity)

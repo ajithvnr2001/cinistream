@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
+import android.os.StatFs
 import com.example.data.OfflineDownloadDao
 import com.example.data.OfflineDownloadEntity
 import com.example.model.StreamFormat
@@ -42,6 +43,7 @@ import java.io.RandomAccessFile
 import java.net.URI
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
@@ -134,7 +136,7 @@ class OfflineDownloadManager(
         private const val MAX_NETWORK_RETRIES = 5
         private const val MAX_SERVER_RETRIES = 3
         private const val MAX_REDIRECT_HOPS = 5
-        private const val MAX_SINGLE_FILE_BYTES = 8L * 1024L * 1024L * 1024L // 8 GB safety cap
+        private const val PROBE_TIMEOUT_SECONDS = 8L
         private const val STATE_FILE_NAME = "download_state.json"
         const val SIDECAR_AUDIO_FILE_NAME = "offline_audio.json"
 
@@ -959,6 +961,43 @@ class OfflineDownloadManager(
 
     private class NetworkPausedException(message: String) : IOException(message)
 
+    private class HttpStatusException(
+        val httpCode: Int,
+        val retryAfterMs: Long? = null,
+        message: String = "HTTP $httpCode"
+    ) : IllegalStateException(message)
+
+    private class InsufficientStorageException(message: String) : IllegalStateException(message)
+
+    private class FallbackToSingleStreamException(
+        message: String,
+        val httpCode: Int? = null,
+        val retryAfterMs: Long? = null
+    ) : IllegalStateException(message)
+
+    private class AllMirrorsFailedException(
+        val lastError: Throwable,
+        val attemptedMirrors: Int
+    ) : IllegalStateException(lastError.message ?: "Download failed")
+
+    private sealed class PlaylistProbeResult {
+        data class HlsManifest(
+            val finalUrl: String,
+            val headers: Map<String, String>,
+            val text: String
+        ) : PlaylistProbeResult()
+
+        data class BinaryProgressive(
+            val finalUrl: String,
+            val contentLength: Long
+        ) : PlaylistProbeResult()
+
+        data class Failed(
+            val reason: String,
+            val httpCode: Int? = null
+        ) : PlaylistProbeResult()
+    }
+
     private data class ChunkCheckpoint(
         val start: Long,
         var current: Long,
@@ -983,7 +1022,11 @@ class OfflineDownloadManager(
         val externalAudioLanguage: String? = null,
         val externalAudioFormatBadge: String? = null,
         val externalAudioIsHls: Boolean = false,
-        val externalAudioDelayMs: Long = 0L
+        val externalAudioDelayMs: Long = 0L,
+        val mirrorUrls: List<String> = emptyList(),
+        val activeMirrorIndex: Int = 0,
+        val forceSingleStream: Boolean = false,
+        val resolvedFileName: String? = null
     )
 
     private val appContext = context.applicationContext
@@ -998,7 +1041,21 @@ class OfflineDownloadManager(
         .followSslRedirects(false)
         .build()
 
+    private val probeClient: OkHttpClient = downloadClient.newBuilder()
+        .connectTimeout(PROBE_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+        .readTimeout(PROBE_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+        .build()
+
     private val rootDir: File = File(context.filesDir, "offline_downloads").apply { mkdirs() }
+    internal var availableStorageBytesProvider: () -> Long = {
+        val statFsBytes = runCatching { StatFs(rootDir.absolutePath).availableBytes }.getOrDefault(0L)
+        if (statFsBytes > 0L) {
+            statFsBytes
+        } else {
+            runCatching { rootDir.usableSpace }.getOrDefault(0L).takeIf { it > 0L } ?: -1L
+        }
+    }
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val activeJobs = ConcurrentHashMap<Long, Job>()
     // Session-scoped headers kept in RAM only (never written as plaintext secrets to disk)
@@ -1012,6 +1069,9 @@ class OfflineDownloadManager(
 
     private val _downloadSpeeds = MutableStateFlow<Map<Long, Long>>(emptyMap())
     val downloadSpeeds: StateFlow<Map<Long, Long>> = _downloadSpeeds.asStateFlow()
+
+    private val _downloadMeta = MutableStateFlow<Map<Long, DownloadRuntimeMeta>>(emptyMap())
+    val downloadMeta: StateFlow<Map<Long, DownloadRuntimeMeta>> = _downloadMeta.asStateFlow()
 
     init {
         registerConnectivityMonitor()
@@ -1142,63 +1202,79 @@ class OfflineDownloadManager(
     fun observeDownloads(): Flow<List<OfflineDownloadEntity>> = dao.observeDownloads()
 
     /**
-     * Probes an HLS playlist to discover all available video qualities (resolutions, bitrates,
-     * audio tracks, and estimated offline sizes). Returns an empty list for non-HLS or single-variant
-     * streams so the UI can begin downloading immediately without showing a picker.
+     * Probes an HLS playlist across the primary URL and any configured backup mirrors to discover
+     * all available video qualities (resolutions, bitrates, audio tracks, and estimated offline sizes).
+     *
+     * Extensionless URLs are probed using a bounded 64 KB `Range` request so multi-GB direct CDN
+     * links short-circuit immediately as progressive without stalling or tripping rate limits.
      */
     suspend fun inspectHlsQualities(
         sourceUrl: String,
         headers: Map<String, String> = emptyMap(),
-        durationMs: Long = 0L
+        durationMs: Long = 0L,
+        mirrorUrls: List<String> = emptyList()
     ): List<DownloadQualityOption> = withContext(Dispatchers.IO) {
-        val trimmed = sourceUrl.trim()
-        if (!trimmed.startsWith("http://", ignoreCase = true) &&
-            !trimmed.startsWith("https://", ignoreCase = true)
-        ) {
-            return@withContext emptyList()
+        val candidates = CdnMirrorResolver.buildCandidateUrls(
+            primaryUrl = sourceUrl,
+            itemMirrors = mirrorUrls
+        ).filter { it.startsWith("http://", ignoreCase = true) || it.startsWith("https://", ignoreCase = true) }
+        if (candidates.isEmpty()) return@withContext emptyList()
+
+        for (candidate in candidates) {
+            when (val probeResult = probePlaylistBounded(candidate, headers)) {
+                is PlaylistProbeResult.BinaryProgressive -> {
+                    // Confirmed direct binary video/audio stream — stop probing immediately
+                    return@withContext emptyList()
+                }
+                is PlaylistProbeResult.HlsManifest -> {
+                    val (resolvedUrl, resolvedHeaders, text) = probeResult
+                    if (!text.contains("#EXT-X-STREAM-INF", ignoreCase = true)) {
+                        return@withContext emptyList()
+                    }
+                    val initialOptions = parseHlsQualityOptions(resolvedUrl, text, durationMs)
+                    if (durationMs > 0L || initialOptions.isEmpty()) {
+                        return@withContext initialOptions
+                    }
+                    val firstVariantUrl = initialOptions.first().variantPlaylistUrl
+                    val probedDurationMs = runCatching {
+                        (probePlaylistBounded(firstVariantUrl, resolvedHeaders) as? PlaylistProbeResult.HlsManifest)
+                            ?.text
+                            ?.let { parseHlsPlaylistDurationMs(it) }
+                            ?: 0L
+                    }.getOrDefault(0L)
+                    return@withContext if (probedDurationMs > 0L) {
+                        parseHlsQualityOptions(resolvedUrl, text, probedDurationMs)
+                    } else {
+                        initialOptions
+                    }
+                }
+                is PlaylistProbeResult.Failed -> {
+                    // Try next CDN mirror before giving up on HLS inspection
+                    continue
+                }
+            }
         }
-        runCatching {
-            val result = fetchPlaylistTextBounded(trimmed, headers) ?: return@runCatching emptyList()
-            val (resolvedUrl, resolvedHeaders, text) = result
-            if (!text.contains("#EXT-X-STREAM-INF", ignoreCase = true)) {
-                return@runCatching emptyList()
-            }
-            val initialOptions = parseHlsQualityOptions(resolvedUrl, text, durationMs)
-            if (durationMs > 0L || initialOptions.isEmpty()) {
-                return@runCatching initialOptions
-            }
-            // Probe first variant playlist to sum #EXTINF durations so estimated sizes are always accurate
-            val firstVariantUrl = initialOptions.first().variantPlaylistUrl
-            val probedDurationMs = runCatching {
-                fetchPlaylistTextBounded(firstVariantUrl, resolvedHeaders)?.third
-                    ?.let { parseHlsPlaylistDurationMs(it) }
-                    ?: 0L
-            }.getOrDefault(0L)
-            if (probedDurationMs > 0L) {
-                parseHlsQualityOptions(resolvedUrl, text, probedDurationMs)
-            } else {
-                initialOptions
-            }
-        }.getOrDefault(emptyList())
+        emptyList()
     }
 
     /**
-     * Probes HLS variants (when applicable) AND merges any loaded external audio tracks
-     * (`.m3u8`, `.mp3`, `.ac3`, `.flac`, `.wav`, `.m4a`, etc.) into selectable download options.
+     * Probes HLS variants (when applicable) across the ordered mirror chain AND merges any loaded
+     * external audio tracks (`.m3u8`, `.mp3`, `.ac3`, `.flac`, `.wav`, `.m4a`, etc.) into
+     * selectable download options.
      */
     suspend fun inspectDownloadOptions(
         sourceUrl: String,
         format: StreamFormat = StreamFormat.AUTO,
         headers: Map<String, String> = emptyMap(),
         durationMs: Long = 0L,
-        externalAudios: List<DownloadExternalAudioCandidate> = emptyList()
+        externalAudios: List<DownloadExternalAudioCandidate> = emptyList(),
+        mirrorUrls: List<String> = emptyList()
     ): List<DownloadQualityOption> = withContext(Dispatchers.IO) {
-        val trimmed = sourceUrl.trim()
-        if (!trimmed.startsWith("http://", ignoreCase = true) &&
-            !trimmed.startsWith("https://", ignoreCase = true)
-        ) {
-            return@withContext emptyList()
-        }
+        val candidates = CdnMirrorResolver.buildCandidateUrls(
+            primaryUrl = sourceUrl,
+            itemMirrors = mirrorUrls
+        ).filter { it.startsWith("http://", ignoreCase = true) || it.startsWith("https://", ignoreCase = true) }
+        val trimmed = candidates.firstOrNull() ?: return@withContext emptyList()
         val pathLower = trimmed.substringBefore('?').substringBefore('#').lowercase(Locale.US)
         val isKnownProgressiveExt = pathLower.endsWith(".mp4") ||
             pathLower.endsWith(".mkv") ||
@@ -1208,8 +1284,11 @@ class OfflineDownloadManager(
             pathLower.endsWith(".m4v") ||
             pathLower.endsWith(".ts")
 
-        val baseHlsOptions = if (!isKnownProgressiveExt || format == StreamFormat.HLS || format == StreamFormat.M3U8) {
-            inspectHlsQualities(trimmed, headers, durationMs)
+        val anyMirrorLooksHls = candidates.any {
+            it.contains(".m3u8", ignoreCase = true) || it.contains("format=m3u8", ignoreCase = true)
+        }
+        val baseHlsOptions = if (!isKnownProgressiveExt || format == StreamFormat.HLS || format == StreamFormat.M3U8 || anyMirrorLooksHls) {
+            inspectHlsQualities(trimmed, headers, durationMs, candidates.drop(1))
         } else {
             emptyList()
         }
@@ -1254,14 +1333,14 @@ class OfflineDownloadManager(
         format: StreamFormat,
         posterUrl: String? = null,
         headers: Map<String, String> = emptyMap(),
-        selectedQuality: DownloadQualityOption? = null
+        selectedQuality: DownloadQualityOption? = null,
+        mirrorUrls: List<String> = emptyList()
     ) {
-        val trimmedUrl = sourceUrl.trim()
-        if (!trimmedUrl.startsWith("http://", ignoreCase = true) &&
-            !trimmedUrl.startsWith("https://", ignoreCase = true)
-        ) {
-            return
-        }
+        val orderedMirrors = CdnMirrorResolver.buildCandidateUrls(
+            primaryUrl = sourceUrl,
+            itemMirrors = mirrorUrls
+        ).filter { it.startsWith("http://", ignoreCase = true) || it.startsWith("https://", ignoreCase = true) }
+        val trimmedUrl = orderedMirrors.firstOrNull() ?: return
         scope.launch {
             val existing = dao.getBySourceUrl(trimmedUrl)
             if (existing != null && existing.status == STATUS_DOWNLOADING && activeJobs.containsKey(existing.id)) {
@@ -1325,7 +1404,9 @@ class OfflineDownloadManager(
                 format = format,
                 headers = headers.ifEmpty { sessionHeadersById[resolvedId].orEmpty() },
                 selectedQuality = selectedQuality,
-                preserveExistingProgress = isResumingSame
+                preserveExistingProgress = isResumingSame,
+                mirrorUrls = orderedMirrors,
+                advanceMirrorOnFailure = existing?.status == STATUS_FAILED
             )
         }
     }
@@ -1335,6 +1416,7 @@ class OfflineDownloadManager(
         autoResumeIds.remove(downloadId)
         activeJobs.remove(downloadId)?.cancel()
         clearSpeed(downloadId)
+        clearMeta(downloadId)
         scope.launch {
             val entity = dao.getById(downloadId) ?: return@launch
             if (entity.status == STATUS_DOWNLOADING || entity.status == STATUS_QUEUED) {
@@ -1351,7 +1433,11 @@ class OfflineDownloadManager(
         }
     }
 
-    fun resumeDownload(downloadId: Long, headersOverride: Map<String, String> = emptyMap()) {
+    fun resumeDownload(
+        downloadId: Long,
+        headersOverride: Map<String, String> = emptyMap(),
+        mirrorUrlsOverride: List<String> = emptyList()
+    ) {
         manualPausedIds.remove(downloadId)
         autoResumeIds.remove(downloadId)
         scope.launch {
@@ -1373,7 +1459,9 @@ class OfflineDownloadManager(
                 format = format,
                 headers = effectiveHeaders,
                 selectedQuality = null,
-                preserveExistingProgress = true
+                preserveExistingProgress = true,
+                mirrorUrls = mirrorUrlsOverride,
+                advanceMirrorOnFailure = entity.status == STATUS_FAILED
             )
         }
     }
@@ -1384,6 +1472,7 @@ class OfflineDownloadManager(
         activeJobs.remove(downloadId)?.cancel()
         sessionHeadersById.remove(downloadId)
         clearSpeed(downloadId)
+        clearMeta(downloadId)
         scope.launch {
             val entity = dao.getById(downloadId) ?: return@launch
             if (entity.status == STATUS_DOWNLOADING || entity.status == STATUS_QUEUED || entity.status == STATUS_PAUSED) {
@@ -1407,6 +1496,7 @@ class OfflineDownloadManager(
         activeJobs.remove(downloadId)?.cancel()
         sessionHeadersById.remove(downloadId)
         clearSpeed(downloadId)
+        clearMeta(downloadId)
         scope.launch {
             val entity = dao.getById(downloadId)
             if (entity != null) {
@@ -1428,6 +1518,16 @@ class OfflineDownloadManager(
         }
     }
 
+    private fun updateMeta(downloadId: Long, meta: DownloadRuntimeMeta) {
+        _downloadMeta.update { current -> current + (downloadId to meta) }
+    }
+
+    private fun clearMeta(downloadId: Long) {
+        _downloadMeta.update { current ->
+            if (downloadId in current) current - downloadId else current
+        }
+    }
+
     private fun resolveDownloadFolder(entity: OfflineDownloadEntity): File {
         // Use stable ID prefix so title edits (e.g., appending "(720p)") never orphan existing resume files
         val existingByPrefix = rootDir.listFiles()?.firstOrNull {
@@ -1442,7 +1542,9 @@ class OfflineDownloadManager(
         format: StreamFormat,
         headers: Map<String, String>,
         selectedQuality: DownloadQualityOption?,
-        preserveExistingProgress: Boolean
+        preserveExistingProgress: Boolean,
+        mirrorUrls: List<String> = emptyList(),
+        advanceMirrorOnFailure: Boolean = false
     ) {
         activeJobs.remove(id)?.cancel()
         val job = scope.launch {
@@ -1461,27 +1563,54 @@ class OfflineDownloadManager(
                 folder.mkdirs()
             }
 
-            if (selectedQuality != null) {
-                writeCheckpoint(
-                    folder,
-                    DownloadCheckpoint(
-                        selectedVariantUrl = selectedQuality.variantPlaylistUrl.takeIf { it.isNotBlank() },
-                        selectedStreamInf = selectedQuality.streamInfLine.takeIf { it.isNotBlank() },
-                        selectedAudioUrl = selectedQuality.audioPlaylistUrl,
-                        selectedAudioName = selectedQuality.audioName,
-                        selectedAudioLanguage = selectedQuality.audioLanguage,
-                        selectedQualityLabel = selectedQuality.label,
-                        isProgressiveVideo = selectedQuality.isProgressiveVideo,
-                        externalAudioUrl = selectedQuality.externalAudioUrl,
-                        externalAudioId = selectedQuality.externalAudioId,
-                        externalAudioLabel = selectedQuality.audioName.takeIf { selectedQuality.isExternalAudio },
-                        externalAudioLanguage = selectedQuality.audioLanguage,
-                        externalAudioFormatBadge = selectedQuality.externalAudioFormatBadge,
-                        externalAudioIsHls = selectedQuality.externalAudioIsHls,
-                        externalAudioDelayMs = selectedQuality.externalAudioDelayMs
-                    )
+            // Build deduplicated ordered mirror chain (active mirror first -> remaining backups)
+            val savedMirrors = savedCheckpoint?.mirrorUrls.orEmpty()
+            val effectiveMirrors = when {
+                mirrorUrls.isNotEmpty() -> CdnMirrorResolver.buildCandidateUrls(
+                    primaryUrl = mirrorUrls.first(),
+                    itemMirrors = mirrorUrls.drop(1) + listOf(entity.sourceUrl) + savedMirrors
+                )
+                savedMirrors.isNotEmpty() -> savedMirrors
+                else -> listOf(entity.sourceUrl)
+            }.filter { it.startsWith("http://", ignoreCase = true) || it.startsWith("https://", ignoreCase = true) }
+                .ifEmpty { listOf(entity.sourceUrl) }
+
+            val initialMirrorIndex = when {
+                mirrorUrls.isNotEmpty() && !advanceMirrorOnFailure -> 0
+                advanceMirrorOnFailure && effectiveMirrors.size > 1 -> {
+                    val prev = savedCheckpoint?.activeMirrorIndex ?: 0
+                    (prev + 1) % effectiveMirrors.size
+                }
+                else -> (savedCheckpoint?.activeMirrorIndex ?: 0).coerceIn(0, effectiveMirrors.lastIndex)
+            }
+
+            val baseCheckpoint = if (selectedQuality != null) {
+                DownloadCheckpoint(
+                    selectedVariantUrl = selectedQuality.variantPlaylistUrl.takeIf { it.isNotBlank() },
+                    selectedStreamInf = selectedQuality.streamInfLine.takeIf { it.isNotBlank() },
+                    selectedAudioUrl = selectedQuality.audioPlaylistUrl,
+                    selectedAudioName = selectedQuality.audioName,
+                    selectedAudioLanguage = selectedQuality.audioLanguage,
+                    selectedQualityLabel = selectedQuality.label,
+                    isProgressiveVideo = selectedQuality.isProgressiveVideo,
+                    externalAudioUrl = selectedQuality.externalAudioUrl,
+                    externalAudioId = selectedQuality.externalAudioId,
+                    externalAudioLabel = selectedQuality.audioName.takeIf { selectedQuality.isExternalAudio },
+                    externalAudioLanguage = selectedQuality.audioLanguage,
+                    externalAudioFormatBadge = selectedQuality.externalAudioFormatBadge,
+                    externalAudioIsHls = selectedQuality.externalAudioIsHls,
+                    externalAudioDelayMs = selectedQuality.externalAudioDelayMs,
+                    mirrorUrls = effectiveMirrors,
+                    activeMirrorIndex = initialMirrorIndex,
+                    forceSingleStream = savedCheckpoint?.forceSingleStream ?: false
+                )
+            } else {
+                (savedCheckpoint ?: DownloadCheckpoint()).copy(
+                    mirrorUrls = effectiveMirrors,
+                    activeMirrorIndex = initialMirrorIndex
                 )
             }
+            writeCheckpoint(folder, baseCheckpoint)
 
             try {
                 dao.updateStatus(
@@ -1493,52 +1622,34 @@ class OfflineDownloadManager(
                     localFilePath = "",
                     errorMessage = null
                 )
-                val effectiveCheckpoint = readCheckpoint(folder)
-                val hasExternalAudio = !effectiveCheckpoint?.externalAudioUrl.isNullOrBlank()
+                val effectiveCheckpoint = readCheckpoint(folder) ?: baseCheckpoint
+                val hasExternalAudio = !effectiveCheckpoint.externalAudioUrl.isNullOrBlank()
                 val videoProgressRange = if (hasExternalAudio) 0..85 else 0..99
 
-                val hasSelectedHlsVariant = !selectedQuality?.variantPlaylistUrl.isNullOrBlank() ||
-                    !effectiveCheckpoint?.selectedVariantUrl.isNullOrBlank()
-                val isHls = when {
-                    selectedQuality?.isProgressiveVideo == true || effectiveCheckpoint?.isProgressiveVideo == true -> false
-                    hasSelectedHlsVariant -> true
-                    format == StreamFormat.HLS || format == StreamFormat.M3U8 -> true
-                    entity.sourceUrl.contains(".m3u8", ignoreCase = true) -> true
-                    else -> false
-                }
-
-                val savedVideoPath = effectiveCheckpoint?.completedVideoPath
-                val finalPath = if (effectiveCheckpoint?.videoCompleted == true &&
+                val savedVideoPath = effectiveCheckpoint.completedVideoPath
+                val finalPath = if (effectiveCheckpoint.videoCompleted &&
                     !savedVideoPath.isNullOrBlank() &&
                     File(savedVideoPath).exists() &&
                     File(savedVideoPath).length() > 0L
                 ) {
                     savedVideoPath
                 } else {
-                    val downloadedVideoPath = if (isHls) {
-                        downloadHlsStreamParallel(
-                            id = id,
-                            playlistUrl = entity.sourceUrl,
-                            folder = folder,
-                            headers = headers,
-                            checkpoint = effectiveCheckpoint,
-                            progressRange = videoProgressRange
-                        )
-                    } else {
-                        downloadProgressiveFileFast(
-                            id = id,
-                            url = entity.sourceUrl,
-                            format = format,
-                            folder = folder,
-                            headers = headers,
-                            checkpoint = effectiveCheckpoint,
-                            progressRange = videoProgressRange
-                        )
-                    }
-                    if (hasExternalAudio && effectiveCheckpoint != null) {
+                    val downloadedVideoPath = executeVideoDownloadWithMirrorFailover(
+                        id = id,
+                        mirrors = effectiveMirrors,
+                        startMirrorIndex = initialMirrorIndex,
+                        requestedFormat = format,
+                        folder = folder,
+                        headers = headers,
+                        initialCheckpoint = effectiveCheckpoint,
+                        selectedQuality = selectedQuality,
+                        progressRange = videoProgressRange
+                    )
+                    if (hasExternalAudio) {
+                        val latestCp = readCheckpoint(folder) ?: effectiveCheckpoint
                         writeCheckpoint(
                             folder,
-                            effectiveCheckpoint.copy(
+                            latestCp.copy(
                                 videoCompleted = true,
                                 completedVideoPath = downloadedVideoPath
                             )
@@ -1547,12 +1658,13 @@ class OfflineDownloadManager(
                     downloadedVideoPath
                 }
 
-                if (hasExternalAudio && effectiveCheckpoint != null) {
+                if (hasExternalAudio) {
+                    val latestCp = readCheckpoint(folder) ?: effectiveCheckpoint
                     val sidecar = downloadExternalAudioSidecar(
                         id = id,
                         folder = folder,
                         headers = headers,
-                        checkpoint = effectiveCheckpoint,
+                        checkpoint = latestCp,
                         progressRange = 85..99
                     )
                     writeOfflineSidecarAudio(folder, sidecar)
@@ -1564,6 +1676,7 @@ class OfflineDownloadManager(
                 autoResumeIds.remove(id)
                 manualPausedIds.remove(id)
                 clearSpeed(id)
+                clearMeta(id)
                 dao.updateStatus(
                     id = id,
                     status = STATUS_COMPLETED,
@@ -1575,10 +1688,12 @@ class OfflineDownloadManager(
                 )
             } catch (ce: CancellationException) {
                 clearSpeed(id)
+                clearMeta(id)
                 // NEVER delete folder on cancellation here; cancelDownload/deleteDownload handle cleanup explicitly
                 throw ce
             } catch (npe: NetworkPausedException) {
                 clearSpeed(id)
+                clearMeta(id)
                 // Preserve 100% of downloaded segments/chunks and auto-resume when network returns
                 if (id !in manualPausedIds) {
                     autoResumeIds.add(id)
@@ -1594,10 +1709,31 @@ class OfflineDownloadManager(
                     localFilePath = "",
                     errorMessage = "Paused · Waiting for network"
                 )
+            } catch (amfe: AllMirrorsFailedException) {
+                clearSpeed(id)
+                clearMeta(id)
+                val latest = dao.getById(id)
+                val savedBytes = maxOf(latest?.bytesDownloaded ?: 0L, computeCompletedBytesOnDisk(folder))
+                val httpCode = (amfe.lastError as? HttpStatusException)?.httpCode
+                val clearMessage = DownloadDiagnostics.classifyDownloadError(
+                    error = amfe.lastError,
+                    attemptedMirrors = amfe.attemptedMirrors,
+                    explicitHttpCode = httpCode
+                )
+                dao.updateStatus(
+                    id = id,
+                    status = STATUS_FAILED,
+                    progressPercent = latest?.progressPercent ?: entity.progressPercent,
+                    bytesDownloaded = savedBytes,
+                    totalBytes = latest?.totalBytes ?: entity.totalBytes,
+                    localFilePath = "",
+                    errorMessage = clearMessage
+                )
             } catch (t: Throwable) {
                 clearSpeed(id)
+                clearMeta(id)
                 // Preserve partial progress on disk so Retry resumes instead of restarting from 0%!
-                val isConnectivityError = isTransientNetworkError(t)
+                val isConnectivityError = isTransientNetworkError(t) && !isNetworkAvailable.get()
                 val latest = dao.getById(id)
                 val savedBytes = maxOf(latest?.bytesDownloaded ?: 0L, computeCompletedBytesOnDisk(folder))
                 if (isConnectivityError) {
@@ -1614,6 +1750,12 @@ class OfflineDownloadManager(
                         errorMessage = "Paused · Waiting for network"
                     )
                 } else {
+                    val httpCode = (t as? HttpStatusException)?.httpCode
+                    val clearMessage = DownloadDiagnostics.classifyDownloadError(
+                        error = t,
+                        attemptedMirrors = 1,
+                        explicitHttpCode = httpCode
+                    )
                     dao.updateStatus(
                         id = id,
                         status = STATUS_FAILED,
@@ -1621,11 +1763,12 @@ class OfflineDownloadManager(
                         bytesDownloaded = savedBytes,
                         totalBytes = latest?.totalBytes ?: entity.totalBytes,
                         localFilePath = "",
-                        errorMessage = t.message?.take(140) ?: "Download failed"
+                        errorMessage = clearMessage
                     )
                 }
             } finally {
                 clearSpeed(id)
+                clearMeta(id)
                 activeJobs.remove(id)
                 if (id in autoResumeIds && id !in manualPausedIds && isNetworkAvailable.get()) {
                     triggerAutoResumeForNetworkRecovery()
@@ -1635,8 +1778,132 @@ class OfflineDownloadManager(
         activeJobs[id] = job
     }
 
+    /**
+     * Executes video download across the ordered [mirrors] chain starting at [startMirrorIndex].
+     * Re-detects format per mirror (supporting mixed HLS + direct MP4/MKV mirrors) and automatically
+     * steps to the next mirror on HTTP/CDN/timeout failures before throwing [AllMirrorsFailedException].
+     */
+    private suspend fun executeVideoDownloadWithMirrorFailover(
+        id: Long,
+        mirrors: List<String>,
+        startMirrorIndex: Int,
+        requestedFormat: StreamFormat,
+        folder: File,
+        headers: Map<String, String>,
+        initialCheckpoint: DownloadCheckpoint,
+        selectedQuality: DownloadQualityOption?,
+        progressRange: IntRange
+    ): String {
+        val totalMirrors = mirrors.size.coerceAtLeast(1)
+        var lastError: Throwable? = null
+        var attemptedCount = 0
+
+        for (offset in 0 until totalMirrors) {
+            currentCoroutineContext().ensureActive()
+            val mirrorIdx = (startMirrorIndex + offset) % totalMirrors
+            val mirrorUrl = mirrors[mirrorIdx]
+            val isFailoverAttempt = offset > 0
+            attemptedCount++
+
+            val currentCp = (readCheckpoint(folder) ?: initialCheckpoint).let { cp ->
+                if (isFailoverAttempt) {
+                    // Switching mirrors: clear previous mirror's variant/chunk state so the new mirror starts cleanly
+                    cp.resolvedFileName?.let { File(folder, it).delete() }
+                    cp.copy(
+                        selectedVariantUrl = null,
+                        selectedStreamInf = null,
+                        selectedAudioUrl = null,
+                        contentLength = 0L,
+                        chunks = emptyList(),
+                        isProgressiveVideo = false,
+                        activeMirrorIndex = mirrorIdx,
+                        mirrorUrls = mirrors,
+                        forceSingleStream = false,
+                        resolvedFileName = null
+                    )
+                } else {
+                    cp.copy(activeMirrorIndex = mirrorIdx, mirrorUrls = mirrors)
+                }
+            }
+            writeCheckpoint(folder, currentCp)
+
+            val mirrorHost = DownloadDiagnostics.extractHostLabel(mirrorUrl)
+            updateMeta(
+                id,
+                DownloadRuntimeMeta(
+                    activeMirrorIndex = mirrorIdx,
+                    totalMirrors = totalMirrors,
+                    activeHost = mirrorHost,
+                    singleStreamFallback = currentCp.forceSingleStream
+                )
+            )
+
+            val mirrorFormat = CdnMirrorResolver.resolveMirrorStreamFormat(
+                targetUrl = mirrorUrl,
+                fallbackFormat = requestedFormat,
+                isFailoverSwitch = isFailoverAttempt || mirrorIdx > 0
+            )
+
+            val hasSelectedHlsVariant = !isFailoverAttempt && (
+                !selectedQuality?.variantPlaylistUrl.isNullOrBlank() ||
+                    !currentCp.selectedVariantUrl.isNullOrBlank()
+                )
+            val isExplicitHls = when {
+                !isFailoverAttempt && (selectedQuality?.isProgressiveVideo == true || currentCp.isProgressiveVideo) -> false
+                hasSelectedHlsVariant -> true
+                mirrorFormat == StreamFormat.HLS || mirrorFormat == StreamFormat.M3U8 -> true
+                mirrorUrl.contains(".m3u8", ignoreCase = true) -> true
+                else -> false
+            }
+
+            try {
+                return if (isExplicitHls) {
+                    downloadHlsStreamParallel(
+                        id = id,
+                        playlistUrl = mirrorUrl,
+                        folder = folder,
+                        headers = headers,
+                        checkpoint = currentCp,
+                        progressRange = progressRange
+                    )
+                } else {
+                    downloadProgressiveFileFast(
+                        id = id,
+                        url = mirrorUrl,
+                        format = mirrorFormat,
+                        folder = folder,
+                        headers = headers,
+                        checkpoint = currentCp,
+                        progressRange = progressRange
+                    )
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (ise: InsufficientStorageException) {
+                throw ise
+            } catch (npe: NetworkPausedException) {
+                if (!isNetworkAvailable.get() || offset + 1 >= totalMirrors) {
+                    throw npe
+                }
+                // Device is online, so this specific CDN mirror timed out or dropped — fail over!
+                lastError = npe
+            } catch (t: Throwable) {
+                lastError = t
+                if (offset + 1 >= totalMirrors) {
+                    break
+                }
+            }
+        }
+
+        val finalError = lastError ?: IllegalStateException("Download failed")
+        if (attemptedCount > 1) {
+            throw AllMirrorsFailedException(finalError, attemptedCount)
+        }
+        throw finalError
+    }
+
     // -------------------------------------------------------------------------
-    // Resumable Parallel Multi-Chunk Progressive Downloader (4x Range workers)
+    // Resumable Parallel Multi-Chunk Progressive Downloader (4x -> 1x Fallback)
     // -------------------------------------------------------------------------
 
     private data class ProgressiveProbe(
@@ -1644,7 +1911,9 @@ class OfflineDownloadManager(
         val effectiveHeaders: Map<String, String>,
         val contentLength: Long,
         val supportsRanges: Boolean,
-        val contentType: String? = null
+        val contentType: String? = null,
+        val contentDisposition: String? = null,
+        val isHlsManifest: Boolean = false
     )
 
     private suspend fun probeProgressiveUrl(
@@ -1665,32 +1934,64 @@ class OfflineDownloadManager(
                 )
                 return response.use { resp ->
                     val ct = resp.header("Content-Type")
-                    if (resp.code == 206) {
-                        val contentRange = resp.header("Content-Range").orEmpty()
-                        val totalLen = contentRange.substringAfter('/', "").trim().toLongOrNull() ?: 0L
-                        ProgressiveProbe(
-                            finalUrl = finalUrl,
-                            effectiveHeaders = effectiveHeaders,
-                            contentLength = totalLen,
-                            supportsRanges = totalLen > 0L,
-                            contentType = ct
-                        )
-                    } else if (resp.isSuccessful) {
-                        val len = resp.header("Content-Length")?.toLongOrNull() ?: 0L
-                        val acceptsRanges = resp.header("Accept-Ranges").equals("bytes", ignoreCase = true)
-                        ProgressiveProbe(
-                            finalUrl = finalUrl,
-                            effectiveHeaders = effectiveHeaders,
-                            contentLength = len,
-                            supportsRanges = acceptsRanges && len > 0L,
-                            contentType = ct
-                        )
-                    } else {
-                        ProgressiveProbe(url, headers, 0L, false, ct)
+                    val cd = resp.header("Content-Disposition")
+                    val ctLower = ct.orEmpty().lowercase(Locale.US)
+                    val isHls = ctLower.contains("mpegurl") ||
+                        ctLower.contains("m3u") ||
+                        finalUrl.contains(".m3u8", ignoreCase = true)
+
+                    when {
+                        resp.code == 206 -> {
+                            val totalLen = DownloadDiagnostics.parseContentRangeTotalBytes(resp.header("Content-Range"))
+                            ProgressiveProbe(
+                                finalUrl = finalUrl,
+                                effectiveHeaders = effectiveHeaders,
+                                contentLength = totalLen,
+                                supportsRanges = totalLen > 0L,
+                                contentType = ct,
+                                contentDisposition = cd,
+                                isHlsManifest = isHls
+                            )
+                        }
+                        resp.isSuccessful -> {
+                            val len = resp.header("Content-Length")?.toLongOrNull() ?: 0L
+                            val acceptsRanges = resp.header("Accept-Ranges").equals("bytes", ignoreCase = true)
+                            ProgressiveProbe(
+                                finalUrl = finalUrl,
+                                effectiveHeaders = effectiveHeaders,
+                                contentLength = len,
+                                supportsRanges = acceptsRanges && len > 0L,
+                                contentType = ct,
+                                contentDisposition = cd,
+                                isHlsManifest = isHls
+                            )
+                        }
+                        resp.code == 401 || resp.code == 404 || resp.code == 410 -> {
+                            throw HttpStatusException(resp.code)
+                        }
+                        else -> {
+                            // 403/405/416/429/501/503 on a Range probe: fall back cleanly to 1x single-stream
+                            // GET (which either succeeds if Range was blocked or surfaces exact HttpStatusException)
+                            val retryAfter = DownloadDiagnostics.parseRetryAfterMs(resp.header("Retry-After"))
+                            if (resp.code == 429 && retryAfter != null) {
+                                delay(retryAfter.coerceAtMost(2_000L))
+                            }
+                            ProgressiveProbe(
+                                finalUrl = finalUrl,
+                                effectiveHeaders = effectiveHeaders,
+                                contentLength = 0L,
+                                supportsRanges = false,
+                                contentType = ct,
+                                contentDisposition = cd,
+                                isHlsManifest = isHls
+                            )
+                        }
                     }
                 }
             } catch (ce: CancellationException) {
                 throw ce
+            } catch (hse: HttpStatusException) {
+                throw hse
             } catch (ioe: IOException) {
                 attempt++
                 runCatching { downloadClient.connectionPool.evictAll() }
@@ -1711,49 +2012,92 @@ class OfflineDownloadManager(
         checkpoint: DownloadCheckpoint?,
         progressRange: IntRange = 0..99
     ): String {
-        val cleanPath = url.substringBefore('?').lowercase(Locale.US)
-        val ext = when {
-            format == StreamFormat.MKV || cleanPath.endsWith(".mkv") -> "mkv"
-            cleanPath.endsWith(".webm") -> "webm"
-            cleanPath.endsWith(".ts") || cleanPath.endsWith(".m2ts") -> "ts"
-            cleanPath.endsWith(".mov") -> "mov"
-            cleanPath.endsWith(".m4v") -> "m4v"
-            cleanPath.endsWith(".avi") -> "avi"
-            cleanPath.endsWith(".mp3") -> "mp3"
-            cleanPath.endsWith(".ac3") -> "ac3"
-            cleanPath.endsWith(".eac3") || cleanPath.endsWith(".ec3") -> "eac3"
-            cleanPath.endsWith(".flac") -> "flac"
-            cleanPath.endsWith(".wav") -> "wav"
-            cleanPath.endsWith(".m4a") -> "m4a"
-            else -> "mp4"
-        }
-        val outFile = File(folder, "media.$ext")
         val probe = probeProgressiveUrl(url, headers)
 
-        if (probe.contentLength > MAX_SINGLE_FILE_BYTES) {
-            throw IllegalStateException("File exceeds offline size limit")
+        // If an extensionless URL actually resolved to an HLS manifest, route seamlessly to the HLS engine!
+        if (probe.isHlsManifest) {
+            return downloadHlsStreamParallel(
+                id = id,
+                playlistUrl = probe.finalUrl,
+                folder = folder,
+                headers = probe.effectiveHeaders,
+                checkpoint = checkpoint,
+                progressRange = progressRange
+            )
         }
 
-        if (probe.supportsRanges && probe.contentLength >= MIN_MULTICHUNK_BYTES) {
-            downloadProgressiveMultiChunkResumable(
-                id = id,
-                finalUrl = probe.finalUrl,
-                headers = probe.effectiveHeaders,
-                contentLength = probe.contentLength,
-                outFile = outFile,
-                folder = folder,
-                existingCheckpoint = checkpoint,
-                progressRange = progressRange
-            )
-        } else {
-            downloadProgressiveSingleStreamResumable(
-                id = id,
-                url = probe.finalUrl,
-                headers = probe.effectiveHeaders,
-                outFile = outFile,
-                progressRange = progressRange
-            )
+        // Dynamic free-space check (replaces old hard 8 GB cap with StatFs + 512 MB safety reserve)
+        DownloadDiagnostics.validateFreeStorage(
+            requiredBytes = probe.contentLength,
+            availableBytes = availableStorageBytesProvider()
+        )?.let { msg ->
+            throw InsufficientStorageException(msg)
         }
+
+        // Resolve accurate container extension AFTER probing (Content-Disposition -> Content-Type -> finalUrl)
+        val existingNamedFile = checkpoint?.resolvedFileName
+            ?.takeIf { it.isNotBlank() }
+            ?.let { File(folder, it) }
+            ?.takeIf { it.exists() }
+
+        val resolvedFileName = existingNamedFile?.name ?: run {
+            val ext = DownloadDiagnostics.resolveContainerExtension(
+                format = format,
+                sourceUrl = url,
+                finalUrl = probe.finalUrl,
+                contentType = probe.contentType,
+                contentDisposition = probe.contentDisposition
+            )
+            "media.$ext"
+        }
+        val outFile = File(folder, resolvedFileName)
+
+        var workingCheckpoint = (checkpoint ?: DownloadCheckpoint()).copy(
+            resolvedFileName = resolvedFileName
+        )
+        writeCheckpoint(folder, workingCheckpoint)
+
+        val shouldUseMultiChunk = !workingCheckpoint.forceSingleStream &&
+            probe.supportsRanges &&
+            probe.contentLength >= MIN_MULTICHUNK_BYTES
+
+        if (shouldUseMultiChunk) {
+            try {
+                downloadProgressiveMultiChunkResumable(
+                    id = id,
+                    finalUrl = probe.finalUrl,
+                    headers = probe.effectiveHeaders,
+                    contentLength = probe.contentLength,
+                    outFile = outFile,
+                    folder = folder,
+                    existingCheckpoint = workingCheckpoint,
+                    progressRange = progressRange
+                )
+                return outFile.absolutePath
+            } catch (fallback: FallbackToSingleStreamException) {
+                // Clean up sparse pre-allocated chunk file so 1x sequential stream writes cleanly from byte 0
+                runCatching { outFile.delete() }
+                workingCheckpoint = (readCheckpoint(folder) ?: workingCheckpoint).copy(
+                    chunks = emptyList(),
+                    forceSingleStream = true,
+                    resolvedFileName = resolvedFileName
+                )
+                writeCheckpoint(folder, workingCheckpoint)
+                _downloadMeta.value[id]?.let { existingMeta ->
+                    updateMeta(id, existingMeta.copy(singleStreamFallback = true))
+                }
+                val backoffMs = fallback.retryAfterMs ?: if (fallback.httpCode == 429 || fallback.httpCode == 503) 750L else 200L
+                delay(backoffMs)
+            }
+        }
+
+        downloadProgressiveSingleStreamResumable(
+            id = id,
+            url = probe.finalUrl,
+            headers = probe.effectiveHeaders,
+            outFile = outFile,
+            progressRange = progressRange
+        )
         return outFile.absolutePath
     }
 
@@ -1776,8 +2120,12 @@ class OfflineDownloadManager(
         val chunks: List<ChunkCheckpoint> = if (canResumeChunks) {
             existingCheckpoint.chunks.map { it.copy() }
         } else {
-            RandomAccessFile(outFile, "rw").use { raf ->
-                raf.setLength(contentLength)
+            try {
+                RandomAccessFile(outFile, "rw").use { raf ->
+                    raf.setLength(contentLength)
+                }
+            } catch (ioe: IOException) {
+                throw FallbackToSingleStreamException("Pre-allocation failed: ${ioe.message}")
             }
             val chunkCount = PROGRESSIVE_PARALLEL_CHUNKS
             val chunkSize = contentLength / chunkCount
@@ -1842,8 +2190,16 @@ class OfflineDownloadManager(
                                     extraHeaders = mapOf("Range" to "bytes=${chunk.current}-${chunk.end}")
                                 )
                                 response.use { resp ->
-                                    if (resp.code != 206 && !resp.isSuccessful) {
-                                        throw IllegalStateException("HTTP ${resp.code}")
+                                    if (resp.code != 206) {
+                                        val retryAfter = DownloadDiagnostics.parseRetryAfterMs(resp.header("Retry-After"))
+                                        if (DownloadDiagnostics.shouldFallbackToSingleStream(resp.code)) {
+                                            throw FallbackToSingleStreamException(
+                                                message = "Parallel range rejected (HTTP ${resp.code})",
+                                                httpCode = resp.code,
+                                                retryAfterMs = retryAfter
+                                            )
+                                        }
+                                        throw HttpStatusException(resp.code, retryAfter)
                                     }
                                     val body = resp.body ?: throw IllegalStateException("Empty chunk body")
                                     val buffer = ByteArray(64 * 1024)
@@ -1875,9 +2231,21 @@ class OfflineDownloadManager(
                             } catch (ce: CancellationException) {
                                 flushChunkCheckpoint(force = true)
                                 throw ce
+                            } catch (fb: FallbackToSingleStreamException) {
+                                throw fb
+                            } catch (ise: InsufficientStorageException) {
+                                throw ise
                             } catch (npe: NetworkPausedException) {
                                 flushChunkCheckpoint(force = true)
                                 throw npe
+                            } catch (hse: HttpStatusException) {
+                                flushChunkCheckpoint(force = true)
+                                if (hse.httpCode == 401 || hse.httpCode == 404 || hse.httpCode == 410) {
+                                    throw hse
+                                }
+                                attempt++
+                                if (attempt >= MAX_SERVER_RETRIES) throw hse
+                                delay(hse.retryAfterMs ?: (350L * attempt))
                             } catch (t: Throwable) {
                                 flushChunkCheckpoint(force = true)
                                 attempt++
@@ -1924,15 +2292,20 @@ class OfflineDownloadManager(
                         return
                     }
                     if (!resp.isSuccessful) {
-                        throw IllegalStateException("HTTP ${resp.code}")
+                        val retryAfter = DownloadDiagnostics.parseRetryAfterMs(resp.header("Retry-After"))
+                        throw HttpStatusException(resp.code, retryAfter)
                     }
                     val body = resp.body ?: throw IllegalStateException("Empty response body")
                     val appendMode = resp.code == 206 && existingLength > 0L
                     val startOffset = if (appendMode) existingLength else 0L
                     val remainingLength = body.contentLength().coerceAtLeast(0L)
                     val totalExpected = if (remainingLength > 0L) startOffset + remainingLength else 0L
-                    if (totalExpected > MAX_SINGLE_FILE_BYTES) {
-                        throw IllegalStateException("File exceeds offline size limit")
+                    val neededAdditionalBytes = if (remainingLength > 0L) remainingLength else totalExpected
+                    DownloadDiagnostics.validateFreeStorage(
+                        requiredBytes = neededAdditionalBytes,
+                        availableBytes = availableStorageBytesProvider()
+                    )?.let { msg ->
+                        throw InsufficientStorageException(msg)
                     }
 
                     val buffer = ByteArray(64 * 1024)
@@ -1968,8 +2341,18 @@ class OfflineDownloadManager(
                 }
             } catch (ce: CancellationException) {
                 throw ce
+            } catch (ise: InsufficientStorageException) {
+                throw ise
             } catch (npe: NetworkPausedException) {
                 throw npe
+            } catch (hse: HttpStatusException) {
+                // Permanent auth/missing errors fail fast so mirror failover kicks in immediately
+                if (hse.httpCode == 401 || hse.httpCode == 403 || hse.httpCode == 404 || hse.httpCode == 410) {
+                    throw hse
+                }
+                attempt++
+                if (attempt >= MAX_SERVER_RETRIES) throw hse
+                delay(hse.retryAfterMs ?: (500L * attempt))
             } catch (t: Throwable) {
                 attempt++
                 if (isTransientNetworkError(t)) {
@@ -2220,8 +2603,11 @@ class OfflineDownloadManager(
 
         // Direct audio file (.mp3, .ac3, .eac3, .flac, .wav, .m4a, .aac, .opus, .ogg, .dts, etc.)
         val probe = probeProgressiveUrl(extUrl, headers)
-        if (probe.contentLength > MAX_SINGLE_FILE_BYTES) {
-            throw IllegalStateException("External audio exceeds offline size limit")
+        DownloadDiagnostics.validateFreeStorage(
+            requiredBytes = probe.contentLength,
+            availableBytes = availableStorageBytesProvider()
+        )?.let { msg ->
+            throw InsufficientStorageException(msg)
         }
         val ext = resolveExternalAudioFileExtension(
             url = probe.finalUrl,
@@ -2477,38 +2863,102 @@ class OfflineDownloadManager(
     ): Triple<String, Map<String, String>, String>? {
         val (finalUrl, effectiveHeaders, response) = executeWithSafeRedirects(url, headers)
         return response.use { resp ->
-            if (!resp.isSuccessful) return@use null
+            if (!resp.isSuccessful) {
+                val retryAfter = DownloadDiagnostics.parseRetryAfterMs(resp.header("Retry-After"))
+                throw HttpStatusException(resp.code, retryAfter)
+            }
             val text = resp.body?.string() ?: return@use null
             Triple(finalUrl, effectiveHeaders, text)
         }
     }
 
     /**
-     * Safely peeks an HTTP response for HLS playlist inspection (max 512 KB).
-     * Immediately aborts binary media streams (MP4/MKV/audio/octet-stream) without buffering them
-     * so extensionless HLS URLs can be probed with zero risk of OOM or wasted bandwidth.
+     * Safely probes an HTTP URL for HLS playlist inspection without pulling multi-GB binary files.
+     *
+     * For extensionless URLs (such as TorBox/debrid JWT download links), sends a bounded 64 KB
+     * `Range: bytes=0-65535` request with a tight probe timeout and immediately short-circuits on
+     * binary MIME types, `Content-Disposition` media filenames, or total sizes > 8 MB.
      */
+    private suspend fun probePlaylistBounded(
+        url: String,
+        headers: Map<String, String>,
+        maxBytes: Long = 512L * 1024L
+    ): PlaylistProbeResult {
+        val urlLooksHls = url.contains(".m3u8", ignoreCase = true) || url.contains("format=m3u8", ignoreCase = true)
+        val probeExtraHeaders = if (urlLooksHls) {
+            emptyMap()
+        } else {
+            mapOf("Range" to "bytes=0-${DownloadDiagnostics.HLS_PROBE_RANGE_BYTES - 1L}")
+        }
+        return try {
+            val (finalUrl, effectiveHeaders, response) = executeWithSafeRedirects(
+                initialUrl = url,
+                baseHeaders = headers,
+                extraHeaders = probeExtraHeaders,
+                client = probeClient
+            )
+            response.use { resp ->
+                if (resp.code == 416 && !urlLooksHls) {
+                    return@use PlaylistProbeResult.BinaryProgressive(finalUrl, 0L)
+                }
+                if (!resp.isSuccessful) {
+                    return@use PlaylistProbeResult.Failed("HTTP ${resp.code}", resp.code)
+                }
+                val contentType = resp.header("Content-Type")
+                val contentDisposition = resp.header("Content-Disposition")
+                val totalLength = if (resp.code == 206) {
+                    DownloadDiagnostics.parseContentRangeTotalBytes(resp.header("Content-Range"))
+                } else {
+                    resp.body?.contentLength() ?: -1L
+                }
+                if (DownloadDiagnostics.isBinaryNonPlaylistResponse(
+                        sourceUrl = url,
+                        finalUrl = finalUrl,
+                        contentType = contentType,
+                        contentDisposition = contentDisposition,
+                        totalLengthBytes = totalLength
+                    )
+                ) {
+                    return@use PlaylistProbeResult.BinaryProgressive(finalUrl, totalLength.coerceAtLeast(0L))
+                }
+                val peekLimit = if (resp.code == 206) DownloadDiagnostics.HLS_PROBE_RANGE_BYTES else maxBytes
+                val text = resp.peekBody(peekLimit).string()
+                if (!text.contains("#EXTM3U", ignoreCase = true)) {
+                    return@use PlaylistProbeResult.BinaryProgressive(finalUrl, totalLength.coerceAtLeast(0L))
+                }
+                // If an extensionless HLS master playlist happened to exceed 64 KB, fetch the full playlist bounded to 512 KB
+                if (resp.code == 206 && totalLength > DownloadDiagnostics.HLS_PROBE_RANGE_BYTES) {
+                    val (fullUrl, fullHeaders, fullResp) = executeWithSafeRedirects(
+                        initialUrl = finalUrl,
+                        baseHeaders = effectiveHeaders,
+                        client = probeClient
+                    )
+                    return@use fullResp.use { full ->
+                        if (!full.isSuccessful) {
+                            PlaylistProbeResult.HlsManifest(finalUrl, effectiveHeaders, text)
+                        } else {
+                            val fullText = full.peekBody(maxBytes).string()
+                            PlaylistProbeResult.HlsManifest(fullUrl, fullHeaders, fullText)
+                        }
+                    }
+                }
+                PlaylistProbeResult.HlsManifest(finalUrl, effectiveHeaders, text)
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            PlaylistProbeResult.Failed(t.message ?: "Probe failed")
+        }
+    }
+
     private suspend fun fetchPlaylistTextBounded(
         url: String,
         headers: Map<String, String>,
         maxBytes: Long = 512L * 1024L
     ): Triple<String, Map<String, String>, String>? {
-        val (finalUrl, effectiveHeaders, response) = executeWithSafeRedirects(url, headers)
-        return response.use { resp ->
-            if (!resp.isSuccessful) return@use null
-            val contentType = resp.header("Content-Type").orEmpty().lowercase()
-            val urlLooksHls = finalUrl.contains(".m3u8", ignoreCase = true) || url.contains(".m3u8", ignoreCase = true)
-            val contentLooksHls = contentType.contains("mpegurl") || contentType.contains("m3u")
-            val isBinaryMedia = contentType.startsWith("video/") ||
-                contentType.startsWith("audio/") ||
-                contentType.startsWith("image/") ||
-                contentType.startsWith("application/octet-stream")
-            if (isBinaryMedia && !urlLooksHls && !contentLooksHls) return@use null
-            val contentLen = resp.body?.contentLength() ?: -1L
-            if (contentLen > 8L * 1024L * 1024L && !urlLooksHls && !contentLooksHls) return@use null
-            val text = resp.peekBody(maxBytes).string()
-            if (!text.contains("#EXTM3U", ignoreCase = true)) return@use null
-            Triple(finalUrl, effectiveHeaders, text)
+        return when (val result = probePlaylistBounded(url, headers, maxBytes)) {
+            is PlaylistProbeResult.HlsManifest -> Triple(result.finalUrl, result.headers, result.text)
+            else -> null
         }
     }
 
@@ -2594,14 +3044,15 @@ class OfflineDownloadManager(
     private suspend fun executeWithSafeRedirects(
         initialUrl: String,
         baseHeaders: Map<String, String>,
-        extraHeaders: Map<String, String> = emptyMap()
+        extraHeaders: Map<String, String> = emptyMap(),
+        client: OkHttpClient = downloadClient
     ): Triple<String, Map<String, String>, Response> {
         var currentUrl = initialUrl
         var currentHeaders = baseHeaders
         for (hop in 0..MAX_REDIRECT_HOPS) {
             currentCoroutineContext().ensureActive()
             val req = buildRequest(currentUrl, currentHeaders, extraHeaders)
-            val call = downloadClient.newCall(req)
+            val call = client.newCall(req)
             val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
                 if (cause != null) call.cancel()
             }
@@ -2669,6 +3120,14 @@ class OfflineDownloadManager(
                 if (checkpoint.externalAudioFormatBadge != null) put("externalAudioFormatBadge", checkpoint.externalAudioFormatBadge)
                 put("externalAudioIsHls", checkpoint.externalAudioIsHls)
                 put("externalAudioDelayMs", checkpoint.externalAudioDelayMs)
+                put("activeMirrorIndex", checkpoint.activeMirrorIndex)
+                put("forceSingleStream", checkpoint.forceSingleStream)
+                if (checkpoint.resolvedFileName != null) put("resolvedFileName", checkpoint.resolvedFileName)
+                if (checkpoint.mirrorUrls.isNotEmpty()) {
+                    val mirrorsArr = JSONArray()
+                    checkpoint.mirrorUrls.forEach { mirrorsArr.put(it) }
+                    put("mirrorUrls", mirrorsArr)
+                }
                 val arr = JSONArray()
                 checkpoint.chunks.forEach { ch ->
                     arr.put(
@@ -2711,6 +3170,15 @@ class OfflineDownloadManager(
                     }
                 }
             }
+            val mirrorsArr = obj.optJSONArray("mirrorUrls")
+            val mirrors = buildList {
+                if (mirrorsArr != null) {
+                    for (i in 0 until mirrorsArr.length()) {
+                        val m = mirrorsArr.optString(i, "").trim()
+                        if (m.isNotBlank()) add(m)
+                    }
+                }
+            }
             DownloadCheckpoint(
                 selectedVariantUrl = obj.optString("variantUrl", "").takeIf { it.isNotBlank() },
                 selectedStreamInf = obj.optString("streamInf", "").takeIf { it.isNotBlank() },
@@ -2729,7 +3197,11 @@ class OfflineDownloadManager(
                 externalAudioLanguage = obj.optString("externalAudioLanguage", "").takeIf { it.isNotBlank() },
                 externalAudioFormatBadge = obj.optString("externalAudioFormatBadge", "").takeIf { it.isNotBlank() },
                 externalAudioIsHls = obj.optBoolean("externalAudioIsHls", false),
-                externalAudioDelayMs = obj.optLong("externalAudioDelayMs", 0L)
+                externalAudioDelayMs = obj.optLong("externalAudioDelayMs", 0L),
+                mirrorUrls = mirrors,
+                activeMirrorIndex = obj.optInt("activeMirrorIndex", 0),
+                forceSingleStream = obj.optBoolean("forceSingleStream", false),
+                resolvedFileName = obj.optString("resolvedFileName", "").takeIf { it.isNotBlank() }
             )
         }.getOrNull()
     }

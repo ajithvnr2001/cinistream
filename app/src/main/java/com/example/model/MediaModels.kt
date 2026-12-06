@@ -171,11 +171,25 @@ data class JsonPlaylistItem(
                 .thenBy { it.releaseYear?.toIntOrNull() ?: Int.MAX_VALUE }
         )
 
+    fun findPreviousEpisode(currentEpisodeId: String?): SeriesEpisode? {
+        if (currentEpisodeId.isNullOrBlank()) return null
+        val ordered = allEpisodesOrdered()
+        val idx = ordered.indexOfFirst { it.id == currentEpisodeId }
+        return if (idx > 0) ordered[idx - 1] else null
+    }
+
     fun findNextEpisode(currentEpisodeId: String?): SeriesEpisode? {
         if (currentEpisodeId.isNullOrBlank()) return null
         val ordered = allEpisodesOrdered()
         val idx = ordered.indexOfFirst { it.id == currentEpisodeId }
         return if (idx in 0 until ordered.lastIndex) ordered[idx + 1] else null
+    }
+
+    fun findPreviousCollectionMovie(currentMovieId: String?): CollectionMovie? {
+        if (currentMovieId.isNullOrBlank()) return null
+        val ordered = orderedCollectionMovies()
+        val idx = ordered.indexOfFirst { it.id == currentMovieId }
+        return if (idx > 0) ordered[idx - 1] else null
     }
 
     fun findNextCollectionMovie(currentMovieId: String?): CollectionMovie? {
@@ -212,17 +226,93 @@ enum class SubtitleColorPreset(val label: String, val argb: Int) {
     CYAN("Cyan", 0xFF7DD3FC.toInt())
 }
 
-enum class SubtitleBgPreset(val label: String, val argb: Int) {
-    TRANSLUCENT("Cinema Dim", 0xB3080A0F.toInt()),
-    SOLID("Solid Black", 0xFF000000.toInt()),
-    TRANSPARENT("Shadow Only", 0x00000000)
+enum class SubtitleBgPreset(
+    val label: String,
+    val argb: Int,
+    val defaultOpacityPercent: Int
+) {
+    TRANSLUCENT("Cinema Dim", 0xB3080A0F.toInt(), 70),
+    SOLID("Solid Black", 0xFF000000.toInt(), 100),
+    TRANSPARENT("Shadow Only", 0x00000000, 0)
+}
+
+enum class SubtitleHorizontalAlign(val label: String) {
+    LEFT("Left"),
+    CENTER("Center"),
+    RIGHT("Right")
+}
+
+enum class SubtitlePositionPreset(
+    val label: String,
+    val shortLabel: String,
+    val xPercent: Int,
+    val yPercent: Int,
+    val align: SubtitleHorizontalAlign
+) {
+    TOP_LEFT("Top-Left", "TL", 8, 10, SubtitleHorizontalAlign.LEFT),
+    TOP_CENTER("Top-Center", "TC", 50, 10, SubtitleHorizontalAlign.CENTER),
+    TOP_RIGHT("Top-Right", "TR", 92, 10, SubtitleHorizontalAlign.RIGHT),
+    MIDDLE_LEFT("Middle-Left", "ML", 8, 50, SubtitleHorizontalAlign.LEFT),
+    MIDDLE_CENTER("Middle-Center", "MC", 50, 50, SubtitleHorizontalAlign.CENTER),
+    MIDDLE_RIGHT("Middle-Right", "MR", 92, 50, SubtitleHorizontalAlign.RIGHT),
+    BOTTOM_LEFT("Bottom-Left", "BL", 8, 90, SubtitleHorizontalAlign.LEFT),
+    BOTTOM_CENTER("Bottom-Center", "BC", 50, 90, SubtitleHorizontalAlign.CENTER),
+    BOTTOM_RIGHT("Bottom-Right", "BR", 92, 90, SubtitleHorizontalAlign.RIGHT),
+    CUSTOM("Custom", "XY", 50, 90, SubtitleHorizontalAlign.CENTER);
+
+    companion object {
+        val GRID_PRESETS: List<SubtitlePositionPreset> = listOf(
+            TOP_LEFT, TOP_CENTER, TOP_RIGHT,
+            MIDDLE_LEFT, MIDDLE_CENTER, MIDDLE_RIGHT,
+            BOTTOM_LEFT, BOTTOM_CENTER, BOTTOM_RIGHT
+        )
+
+        fun matchPresetOrCustom(
+            xPercent: Int,
+            yPercent: Int,
+            align: SubtitleHorizontalAlign
+        ): SubtitlePositionPreset {
+            return GRID_PRESETS.firstOrNull {
+                it.xPercent == xPercent && it.yPercent == yPercent && it.align == align
+            } ?: CUSTOM
+        }
+    }
 }
 
 data class SubtitleAppearance(
     val textSize: SubtitleTextSize = SubtitleTextSize.MEDIUM,
     val colorPreset: SubtitleColorPreset = SubtitleColorPreset.WHITE,
-    val bgPreset: SubtitleBgPreset = SubtitleBgPreset.TRANSLUCENT
-)
+    val bgPreset: SubtitleBgPreset = SubtitleBgPreset.TRANSLUCENT,
+    val positionPreset: SubtitlePositionPreset = SubtitlePositionPreset.BOTTOM_CENTER,
+    val horizontalAlign: SubtitleHorizontalAlign = SubtitleHorizontalAlign.CENTER,
+    val xPercent: Int = DEFAULT_X_PERCENT,
+    val yPercent: Int = DEFAULT_Y_PERCENT,
+    val textOpacityPercent: Int = DEFAULT_TEXT_OPACITY_PERCENT,
+    val bgOpacityPercent: Int = DEFAULT_BG_OPACITY_PERCENT
+) {
+    val isDefaultPlacementAndOpacity: Boolean
+        get() = positionPreset == SubtitlePositionPreset.BOTTOM_CENTER &&
+            horizontalAlign == SubtitleHorizontalAlign.CENTER &&
+            xPercent == DEFAULT_X_PERCENT &&
+            yPercent == DEFAULT_Y_PERCENT &&
+            textOpacityPercent == DEFAULT_TEXT_OPACITY_PERCENT &&
+            bgOpacityPercent == DEFAULT_BG_OPACITY_PERCENT
+
+    companion object {
+        const val MIN_X_PERCENT = 4
+        const val MAX_X_PERCENT = 96
+        const val MIN_Y_PERCENT = 6
+        const val MAX_Y_PERCENT = 94
+        const val DEFAULT_X_PERCENT = 50
+        const val DEFAULT_Y_PERCENT = 90
+        const val MIN_TEXT_OPACITY_PERCENT = 20
+        const val MAX_TEXT_OPACITY_PERCENT = 100
+        const val DEFAULT_TEXT_OPACITY_PERCENT = 100
+        const val MIN_BG_OPACITY_PERCENT = 0
+        const val MAX_BG_OPACITY_PERCENT = 100
+        const val DEFAULT_BG_OPACITY_PERCENT = 70
+    }
+}
 
 enum class AspectRatioMode(
     val label: String,

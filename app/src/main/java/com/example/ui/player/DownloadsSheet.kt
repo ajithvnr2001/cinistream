@@ -18,6 +18,7 @@ import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -37,6 +38,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.data.OfflineDownloadEntity
+import com.example.player.DownloadRuntimeMeta
 import com.example.player.OfflineDownloadManager
 import com.example.ui.theme.CinemaAmber
 import com.example.ui.theme.ObsidianOutline
@@ -52,6 +54,7 @@ import com.example.ui.theme.SubtitleEmerald
 fun DownloadsSheet(
     downloads: List<OfflineDownloadEntity>,
     downloadSpeeds: Map<Long, Long> = emptyMap(),
+    downloadMeta: Map<Long, DownloadRuntimeMeta> = emptyMap(),
     onPlayDownload: (OfflineDownloadEntity) -> Unit,
     onPauseDownload: ((Long) -> Unit)? = null,
     onResumeDownload: ((Long) -> Unit)? = null,
@@ -131,6 +134,7 @@ fun DownloadsSheet(
                         OfflineDownloadRow(
                             item = item,
                             speedBytesPerSec = downloadSpeeds[item.id] ?: 0L,
+                            runtimeMeta = downloadMeta[item.id],
                             onPlay = { onPlayDownload(item) },
                             onPause = onPauseDownload?.let { fn -> { fn(item.id) } },
                             onResume = onResumeDownload?.let { fn -> { fn(item.id) } },
@@ -149,6 +153,7 @@ fun DownloadsSheet(
 private fun OfflineDownloadRow(
     item: OfflineDownloadEntity,
     speedBytesPerSec: Long = 0L,
+    runtimeMeta: DownloadRuntimeMeta? = null,
     onPlay: () -> Unit,
     onPause: (() -> Unit)? = null,
     onResume: (() -> Unit)? = null,
@@ -169,11 +174,24 @@ private fun OfflineDownloadRow(
     }
     val sizeLabel = formatBytesCompact(item.bytesDownloaded.coerceAtLeast(item.totalBytes))
     val speedLabel = if (isDownloading) OfflineDownloadManager.formatSpeed(speedBytesPerSec) else ""
+    val runtimeBadge = if (isDownloading && runtimeMeta != null) {
+        buildList {
+            if (runtimeMeta.totalMirrors > 1) {
+                val hostSuffix = runtimeMeta.activeHost.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()
+                add("Mirror ${runtimeMeta.activeMirrorIndex + 1}/${runtimeMeta.totalMirrors}$hostSuffix")
+            }
+            if (runtimeMeta.singleStreamFallback) {
+                add("1× stream")
+            }
+        }.joinToString(" · ")
+    } else {
+        ""
+    }
 
     Surface(
         shape = RoundedCornerShape(14.dp),
         color = ObsidianSurfaceHigh,
-        border = BorderStroke(1.dp, ObsidianOutline),
+        border = BorderStroke(1.dp, if (isFailed) SignalRose.copy(alpha = 0.45f) else ObsidianOutline),
         modifier = Modifier
             .fillMaxWidth()
             .testTag("download_item_${item.id}")
@@ -200,13 +218,34 @@ private fun OfflineDownloadRow(
                             }
                             if (speedLabel.isNotBlank()) append(" · $speedLabel")
                             if (sizeLabel.isNotBlank()) append(" · $sizeLabel")
-                            if (!item.errorMessage.isNullOrBlank()) append(" · ${item.errorMessage}")
+                            if (!isFailed && !item.errorMessage.isNullOrBlank()) append(" · ${item.errorMessage}")
                         },
                         style = MaterialTheme.typography.labelSmall,
                         color = statusColor,
-                        maxLines = 2,
+                        maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
+                    if (runtimeBadge.isNotBlank()) {
+                        Text(
+                            text = runtimeBadge,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = SlateInkSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.testTag("download_meta_${item.id}")
+                        )
+                    }
+                    if (isFailed && !item.errorMessage.isNullOrBlank()) {
+                        Spacer(Modifier.height(2.dp))
+                        Text(
+                            text = item.errorMessage,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = SignalRose,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.testTag("download_error_${item.id}")
+                        )
+                    }
                 }
 
                 if (isCompleted) {
@@ -239,8 +278,8 @@ private fun OfflineDownloadRow(
                         modifier = Modifier.testTag("download_resume_${item.id}")
                     ) {
                         Icon(
-                            imageVector = Icons.Rounded.PlayArrow,
-                            contentDescription = "Resume download",
+                            imageVector = if (isFailed) Icons.Rounded.Refresh else Icons.Rounded.PlayArrow,
+                            contentDescription = if (isFailed) "Retry download" else "Resume download",
                             tint = CinemaAmber
                         )
                     }
@@ -269,12 +308,16 @@ private fun OfflineDownloadRow(
                     )
                 }
             }
-            if (isDownloading || isPaused) {
+            if (isDownloading || isPaused || (isFailed && item.progressPercent > 0)) {
                 Spacer(Modifier.height(8.dp))
                 LinearProgressIndicator(
                     progress = { (item.progressPercent / 100f).coerceIn(0f, 1f) },
                     modifier = Modifier.fillMaxWidth(),
-                    color = if (isPaused) CinemaAmber else StreamCyan
+                    color = when {
+                        isFailed -> SignalRose
+                        isPaused -> CinemaAmber
+                        else -> StreamCyan
+                    }
                 )
             }
         }

@@ -16,11 +16,14 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.NetworkCheck
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -48,6 +51,7 @@ import com.example.player.MediaCodecQueueingPolicy
 import com.example.player.PlayerNetworkStats
 import com.example.player.PlayerStatsFormatter
 import com.example.player.PrivateDnsMode
+import com.example.player.VideoFreezeStatus
 import com.example.ui.components.tvFocusHighlight
 import com.example.ui.theme.CinemaAmber
 import com.example.ui.theme.CinemaAmberBright
@@ -68,6 +72,7 @@ fun PlayerStatsOverlay(
     isTv: Boolean,
     showCloseButton: Boolean,
     onClose: () -> Unit,
+    onUnfreezeVideo: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val stats by statsFlow.collectAsStateWithLifecycle()
@@ -76,6 +81,7 @@ fun PlayerStatsOverlay(
         isTv = isTv,
         showCloseButton = showCloseButton,
         onClose = onClose,
+        onUnfreezeVideo = onUnfreezeVideo,
         modifier = modifier
     )
 }
@@ -87,6 +93,7 @@ internal fun PlayerStatsCard(
     isTv: Boolean,
     showCloseButton: Boolean,
     onClose: () -> Unit,
+    onUnfreezeVideo: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val maxCardWidth = if (isTv) 420.dp else 330.dp
@@ -116,10 +123,12 @@ internal fun PlayerStatsCard(
         border = BorderStroke(0.75.dp, Color.White.copy(alpha = 0.14f))
     ) {
         Column(
-            modifier = Modifier.padding(
-                horizontal = 12.dp,
-                vertical = if (isTv) 8.dp else 9.dp
-            ),
+            modifier = Modifier
+                .verticalScroll(rememberScrollState())
+                .padding(
+                    horizontal = 12.dp,
+                    vertical = if (isTv) 8.dp else 9.dp
+                ),
             verticalArrangement = Arrangement.spacedBy(if (isTv) 3.5.dp else 4.5.dp)
         ) {
             // Header row: YouTube-style Stats for Nerds title + live state pill + optional Close button
@@ -378,6 +387,101 @@ internal fun PlayerStatsCard(
                 valueSize = valueFontSize,
                 valueTestTag = "stats_dropped_value"
             )
+
+            // Live Video Frame Health (Silent Freeze Watchdog) + Manual Unfreeze Pill
+            val healthColor = when (stats.videoFreezeStatus) {
+                VideoFreezeStatus.STALLING,
+                VideoFreezeStatus.EXHAUSTED -> SignalRose
+                VideoFreezeStatus.RECOVERING -> CinemaAmberBright
+                VideoFreezeStatus.HEALTHY -> if (stats.videoFreezeRecoveryCount > 0) CinemaAmberBright else SubtitleEmerald
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = "Video Health",
+                    fontFamily = JetBrainsMonoFamily,
+                    fontSize = labelFontSize,
+                    color = Color.White.copy(alpha = 0.62f),
+                    modifier = Modifier.width(86.dp),
+                    maxLines = 1
+                )
+                Text(
+                    text = stats.videoFreezeStatusLabel.ifBlank { "OK" },
+                    fontFamily = JetBrainsMonoFamily,
+                    fontWeight = FontWeight.Medium,
+                    fontSize = valueFontSize,
+                    color = healthColor,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("stats_video_health_value")
+                )
+                if (onUnfreezeVideo != null && (showCloseButton || stats.isVideoFreezeDetected)) {
+                    val pillAccent = if (stats.isVideoFreezeDetected) SignalRose else CinemaAmber
+                    Surface(
+                        onClick = onUnfreezeVideo,
+                        shape = RoundedCornerShape(6.dp),
+                        color = pillAccent.copy(alpha = 0.22f),
+                        border = BorderStroke(0.75.dp, pillAccent.copy(alpha = 0.72f)),
+                        modifier = Modifier
+                            .tvFocusHighlight(shape = RoundedCornerShape(6.dp), focusedScale = 1.06f)
+                            .testTag("stats_unfreeze_video_button")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(3.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Refresh,
+                                contentDescription = "Unfreeze video",
+                                tint = pillAccent,
+                                modifier = Modifier.size(11.dp)
+                            )
+                            Text(
+                                text = "Unfreeze",
+                                fontFamily = JetBrainsMonoFamily,
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 9.5.sp,
+                                color = pillAccent
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (stats.autoSyncSummary.isNotBlank() || stats.audioOutputRouteLabel.isNotBlank()) {
+                val syncDetail = buildString {
+                    if (stats.autoSyncSummary.isNotBlank()) append(stats.autoSyncSummary)
+                    if (stats.avClockSkewMs != 0L) {
+                        if (isNotEmpty()) append(" · ")
+                        append("A/V ${if (stats.avClockSkewMs > 0L) "+" else ""}${stats.avClockSkewMs}ms")
+                    }
+                    if (stats.audioOutputRouteLabel.isNotBlank() && stats.audioOutputRouteLabel != "Device Speaker") {
+                        if (isNotEmpty()) append(" · ")
+                        append(stats.audioOutputRouteLabel)
+                    }
+                }
+                StatLine(
+                    label = "A/V Sync",
+                    value = syncDetail,
+                    valueColor = when {
+                        stats.autoSyncSummary.contains("Drift", ignoreCase = true) ||
+                            stats.autoSyncSummary.contains("Mismatch", ignoreCase = true) ||
+                            stats.autoSyncSummary.contains("late", ignoreCase = true) ||
+                            stats.autoSyncSummary.contains("early", ignoreCase = true) -> CinemaAmberBright
+                        stats.autoSyncSummary.contains("In Sync", ignoreCase = true) -> SubtitleEmerald
+                        else -> Color.White.copy(alpha = 0.88f)
+                    },
+                    labelSize = labelFontSize,
+                    valueSize = valueFontSize,
+                    valueTestTag = "stats_av_sync_value"
+                )
+            }
         }
     }
 }

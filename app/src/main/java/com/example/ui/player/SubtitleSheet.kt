@@ -61,24 +61,44 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.material.icons.automirrored.rounded.FormatAlignLeft
+import androidx.compose.material.icons.automirrored.rounded.FormatAlignRight
+import androidx.compose.material.icons.rounded.FormatAlignCenter
+import androidx.compose.material.icons.rounded.OpenWith
 import androidx.compose.material.icons.rounded.Translate
+import androidx.compose.material3.FilledTonalIconButton
+import androidx.compose.material3.IconButtonDefaults
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.ui.BiasAlignment
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import com.example.R
 import com.example.model.SubtitleAppearance
 import com.example.model.SubtitleBgPreset
 import com.example.model.SubtitleColorPreset
+import com.example.model.SubtitleHorizontalAlign
+import com.example.model.SubtitlePositionPreset
 import com.example.model.SubtitleTextSize
 import com.example.model.TrackOption
 import com.example.player.AudioDelayMath
+import com.example.player.AutoSyncSnapshot
+import com.example.player.SubtitlePlacementEngine
 import com.example.player.SyncTimeUnit
 import com.example.ui.components.SubtitlePillBadge
 import com.example.ui.components.tvFocusHighlight
 import com.example.ui.theme.CinemaAmber
+import com.example.ui.theme.JetBrainsMonoFamily
 import com.example.ui.theme.ObsidianCanvas
 import com.example.ui.theme.ObsidianOutline
 import com.example.ui.theme.ObsidianSurface
 import com.example.ui.theme.ObsidianSurfaceHigh
+import com.example.ui.theme.StreamCyan
 import com.example.ui.theme.SubtitleEmerald
 import com.example.viewmodel.SecondarySubtitleUiState
+import kotlin.math.roundToInt
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -99,10 +119,22 @@ fun SubtitleSheet(
     onUpdateTextSize: (SubtitleTextSize) -> Unit,
     onUpdateColor: (SubtitleColorPreset) -> Unit,
     onUpdateBg: (SubtitleBgPreset) -> Unit,
+    onUpdatePositionPreset: (SubtitlePositionPreset) -> Unit = {},
+    onUpdatePositionXY: (Int, Int) -> Unit = { _, _ -> },
+    onUpdateHorizontalAlign: (SubtitleHorizontalAlign) -> Unit = {},
+    onUpdateTextOpacity: (Int) -> Unit = {},
+    onUpdateBgOpacity: (Int) -> Unit = {},
+    onResetPlacementAndOpacity: () -> Unit = {},
+    onOpenLivePositionBar: (() -> Unit)? = null,
     secondarySubtitleState: SecondarySubtitleUiState = SecondarySubtitleUiState(),
     onPickSecondarySubtitleFile: () -> Unit = {},
     onLoadSecondarySubtitleUrl: (String) -> Unit = {},
-    onClearSecondarySubtitle: () -> Unit = {}
+    onClearSecondarySubtitle: () -> Unit = {},
+    autoSyncSnapshot: AutoSyncSnapshot = AutoSyncSnapshot(),
+    autoSyncEnabled: Boolean = true,
+    onToggleAutoSyncEnabled: (Boolean) -> Unit = {},
+    onTriggerAutoSyncScan: () -> Unit = {},
+    onApplyAutoSyncToSubtitles: ((Long) -> Unit)? = null
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val loadFileFocusRequester = remember { FocusRequester() }
@@ -264,8 +296,8 @@ fun SubtitleSheet(
                 }
             }
 
-            // Subtitle Sync Offset (for loaded external SRT/VTT files)
-            if (hasExternalSubtitles) {
+            // Subtitle Sync Offset (works for BOTH embedded MKV/MP4/HLS tracks and external SRT/VTT/ASS files)
+            if (hasExternalSubtitles || subtitleTracks.isNotEmpty()) {
                 HorizontalDivider(color = ObsidianOutline.copy(alpha = 0.6f))
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Row(
@@ -398,6 +430,22 @@ fun SubtitleSheet(
                                     }
                                 }
                             )
+
+                            SubtitleAutoSyncCompactRow(
+                                snapshot = autoSyncSnapshot,
+                                autoSyncEnabled = autoSyncEnabled,
+                                onToggleAutoSyncEnabled = onToggleAutoSyncEnabled,
+                                onScanNow = onTriggerAutoSyncScan,
+                                onApplyToSubtitles = { targetMs ->
+                                    if (onApplyAutoSyncToSubtitles != null) {
+                                        onApplyAutoSyncToSubtitles(targetMs)
+                                    } else if (onSetOffset != null) {
+                                        onSetOffset(targetMs)
+                                    } else {
+                                        onAdjustOffset(targetMs - subtitleOffsetMs)
+                                    }
+                                }
+                            )
                         }
                     }
                 }
@@ -405,32 +453,89 @@ fun SubtitleSheet(
 
             HorizontalDivider(color = ObsidianOutline.copy(alpha = 0.6f))
 
-            // Subtitle Appearance Customizer
+            // Subtitle Appearance Customizer (with 16:9 Live Stage, Placement & Dual Opacity)
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text(
-                    text = stringResource(R.string.subtitle_style_title),
-                    style = MaterialTheme.typography.titleSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = stringResource(R.string.subtitle_style_title),
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    if (onOpenLivePositionBar != null) {
+                        OutlinedButton(
+                            onClick = onOpenLivePositionBar,
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, StreamCyan.copy(alpha = 0.65f)),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .tvFocusHighlight(shape = RoundedCornerShape(10.dp))
+                                .testTag("subtitle_open_live_position_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.OpenWith,
+                                contentDescription = null,
+                                tint = StreamCyan,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                text = stringResource(R.string.subtitle_adjust_live_over_video),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = StreamCyan,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                }
 
-                // Live Preview Box
-                Box(
+                // 16:9 Live Screen Stage Preview showing proportional X/Y, Alignment, and Dual Opacity
+                val resolvedColors = remember(appearance) {
+                    SubtitlePlacementEngine.resolveColors(appearance)
+                }
+                val biasX = ((appearance.xPercent / 100f) * 2f - 1f).coerceIn(-0.92f, 0.92f)
+                val biasY = ((appearance.yPercent / 100f) * 2f - 1f).coerceIn(-0.88f, 0.88f)
+                val previewTextAlign = when (appearance.horizontalAlign) {
+                    SubtitleHorizontalAlign.LEFT -> TextAlign.Start
+                    SubtitleHorizontalAlign.CENTER -> TextAlign.Center
+                    SubtitleHorizontalAlign.RIGHT -> TextAlign.End
+                }
+                Surface(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(64.dp)
-                        .background(ObsidianCanvas, RoundedCornerShape(12.dp)),
-                    contentAlignment = Alignment.Center
+                        .height(132.dp)
+                        .testTag("subtitle_stage_preview"),
+                    shape = RoundedCornerShape(14.dp),
+                    color = ObsidianCanvas,
+                    border = BorderStroke(1.dp, ObsidianOutline.copy(alpha = 0.7f))
                 ) {
                     Box(
                         modifier = Modifier
-                            .background(Color(appearance.bgPreset.argb), RoundedCornerShape(6.dp))
-                            .padding(horizontal = 12.dp, vertical = 4.dp)
+                            .fillMaxWidth()
+                            .padding(10.dp),
+                        contentAlignment = BiasAlignment(biasX, biasY)
                     ) {
-                        Text(
-                            text = "CineStream Live Subtitle Preview",
-                            color = Color(appearance.colorPreset.argb),
-                            fontSize = (appearance.textSize.sp * 0.85f).sp
-                        )
+                        Box(
+                            modifier = Modifier
+                                .background(
+                                    Color(resolvedColors.backgroundArgb),
+                                    RoundedCornerShape(6.dp)
+                                )
+                                .padding(horizontal = 10.dp, vertical = 4.dp)
+                        ) {
+                            Text(
+                                text = stringResource(R.string.subtitle_preview_sample),
+                                color = Color(resolvedColors.foregroundArgb),
+                                fontSize = (appearance.textSize.sp * 0.78f).sp,
+                                textAlign = previewTextAlign,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
                     }
                 }
 
@@ -502,6 +607,168 @@ fun SubtitleSheet(
                                 selectedContainerColor = CinemaAmber.copy(alpha = 0.2f),
                                 selectedLabelColor = CinemaAmber
                             )
+                        )
+                    }
+                }
+
+                // Placement & Dual Opacity Card
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("subtitle_placement_section"),
+                    shape = RoundedCornerShape(14.dp),
+                    color = ObsidianSurfaceHigh,
+                    border = BorderStroke(1.dp, ObsidianOutline.copy(alpha = 0.7f))
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = stringResource(R.string.subtitle_placement_title),
+                                    style = MaterialTheme.typography.titleSmall
+                                )
+                                Text(
+                                    text = SubtitlePlacementEngine.formatTelemetryBadge(appearance),
+                                    fontFamily = JetBrainsMonoFamily,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = StreamCyan,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.testTag("subtitle_sheet_telemetry_badge")
+                                )
+                            }
+                            if (!appearance.isDefaultPlacementAndOpacity) {
+                                TextButton(
+                                    onClick = onResetPlacementAndOpacity,
+                                    modifier = Modifier
+                                        .tvFocusHighlight(shape = RoundedCornerShape(10.dp))
+                                        .testTag("subtitle_sheet_reset_placement")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Refresh,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(Modifier.width(4.dp))
+                                    Text(stringResource(R.string.subtitle_reset_placement))
+                                }
+                            }
+                        }
+
+                        // 9-Zone Grid + Alignment Selector
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            SubtitleNineZoneGrid(
+                                selectedPreset = appearance.positionPreset,
+                                onSelectPreset = onUpdatePositionPreset,
+                                tagPrefix = "subtitle_sheet_pos_preset"
+                            )
+
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text(
+                                    text = stringResource(R.string.subtitle_align_label),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    SubtitleHorizontalAlign.entries.forEach { align ->
+                                        val selected = appearance.horizontalAlign == align
+                                        val icon = when (align) {
+                                            SubtitleHorizontalAlign.LEFT -> Icons.AutoMirrored.Rounded.FormatAlignLeft
+                                            SubtitleHorizontalAlign.CENTER -> Icons.Rounded.FormatAlignCenter
+                                            SubtitleHorizontalAlign.RIGHT -> Icons.AutoMirrored.Rounded.FormatAlignRight
+                                        }
+                                        FilterChip(
+                                            selected = selected,
+                                            onClick = { onUpdateHorizontalAlign(align) },
+                                            leadingIcon = {
+                                                Icon(
+                                                    imageVector = icon,
+                                                    contentDescription = null,
+                                                    modifier = Modifier.size(16.dp)
+                                                )
+                                            },
+                                            label = { Text(align.label) },
+                                            modifier = Modifier
+                                                .tvFocusHighlight(shape = RoundedCornerShape(8.dp), focusedScale = 1.05f)
+                                                .testTag("subtitle_sheet_align_${align.name.lowercase()}"),
+                                            colors = FilterChipDefaults.filterChipColors(
+                                                selectedContainerColor = CinemaAmber.copy(alpha = 0.22f),
+                                                selectedLabelColor = CinemaAmber,
+                                                selectedLeadingIconColor = CinemaAmber
+                                            )
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        // Fine Horizontal X Slider & Steppers
+                        SubtitlePercentControlRow(
+                            label = "Horizontal (X)",
+                            valuePercent = appearance.xPercent,
+                            minPercent = SubtitleAppearance.MIN_X_PERCENT,
+                            maxPercent = SubtitleAppearance.MAX_X_PERCENT,
+                            stepPercent = SubtitlePlacementEngine.NUDGE_STEP_PERCENT,
+                            accent = StreamCyan,
+                            minusDescription = stringResource(R.string.cd_subtitle_move_left),
+                            plusDescription = stringResource(R.string.cd_subtitle_move_right),
+                            tagPrefix = "subtitle_sheet_x",
+                            onValueChange = { nextX -> onUpdatePositionXY(nextX, appearance.yPercent) }
+                        )
+
+                        // Fine Vertical Y Slider & Steppers
+                        SubtitlePercentControlRow(
+                            label = "Vertical (Y)",
+                            valuePercent = appearance.yPercent,
+                            minPercent = SubtitleAppearance.MIN_Y_PERCENT,
+                            maxPercent = SubtitleAppearance.MAX_Y_PERCENT,
+                            stepPercent = SubtitlePlacementEngine.NUDGE_STEP_PERCENT,
+                            accent = StreamCyan,
+                            minusDescription = stringResource(R.string.cd_subtitle_move_up),
+                            plusDescription = stringResource(R.string.cd_subtitle_move_down),
+                            tagPrefix = "subtitle_sheet_y",
+                            onValueChange = { nextY -> onUpdatePositionXY(appearance.xPercent, nextY) }
+                        )
+
+                        // Independent Text Opacity (20% - 100%)
+                        SubtitlePercentControlRow(
+                            label = stringResource(R.string.subtitle_text_opacity_label),
+                            valuePercent = appearance.textOpacityPercent,
+                            minPercent = SubtitleAppearance.MIN_TEXT_OPACITY_PERCENT,
+                            maxPercent = SubtitleAppearance.MAX_TEXT_OPACITY_PERCENT,
+                            stepPercent = SubtitlePlacementEngine.OPACITY_STEP_PERCENT,
+                            accent = CinemaAmber,
+                            minusDescription = stringResource(R.string.cd_subtitle_text_opacity_minus),
+                            plusDescription = stringResource(R.string.cd_subtitle_text_opacity_plus),
+                            tagPrefix = "subtitle_sheet_text_opacity",
+                            onValueChange = onUpdateTextOpacity
+                        )
+
+                        // Independent Box Opacity (0% - 100%)
+                        SubtitlePercentControlRow(
+                            label = stringResource(R.string.subtitle_bg_opacity_label),
+                            valuePercent = appearance.bgOpacityPercent,
+                            minPercent = SubtitleAppearance.MIN_BG_OPACITY_PERCENT,
+                            maxPercent = SubtitleAppearance.MAX_BG_OPACITY_PERCENT,
+                            stepPercent = SubtitlePlacementEngine.OPACITY_STEP_PERCENT,
+                            accent = SubtitleEmerald,
+                            minusDescription = stringResource(R.string.cd_subtitle_bg_opacity_minus),
+                            plusDescription = stringResource(R.string.cd_subtitle_bg_opacity_plus),
+                            tagPrefix = "subtitle_sheet_bg_opacity",
+                            onValueChange = onUpdateBgOpacity
                         )
                     }
                 }
@@ -687,4 +954,93 @@ private fun SubtitleTrackRow(
         }
     }
 }
+
+@Composable
+private fun SubtitlePercentControlRow(
+    label: String,
+    valuePercent: Int,
+    minPercent: Int,
+    maxPercent: Int,
+    stepPercent: Int,
+    accent: Color,
+    minusDescription: String,
+    plusDescription: String,
+    tagPrefix: String,
+    onValueChange: (Int) -> Unit
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            Text(
+                text = "${valuePercent}%",
+                fontFamily = JetBrainsMonoFamily,
+                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                color = accent,
+                modifier = Modifier.testTag("${tagPrefix}_value")
+            )
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            FilledTonalIconButton(
+                onClick = { onValueChange((valuePercent - stepPercent).coerceIn(minPercent, maxPercent)) },
+                enabled = valuePercent > minPercent,
+                colors = IconButtonDefaults.filledTonalIconButtonColors(
+                    containerColor = ObsidianCanvas,
+                    contentColor = Color.White,
+                    disabledContainerColor = ObsidianCanvas.copy(alpha = 0.45f),
+                    disabledContentColor = Color.White.copy(alpha = 0.35f)
+                ),
+                modifier = Modifier
+                    .minimumInteractiveComponentSize()
+                    .tvFocusHighlight(shape = CircleShape)
+                    .testTag("${tagPrefix}_minus")
+            ) {
+                Icon(imageVector = Icons.Rounded.Remove, contentDescription = minusDescription)
+            }
+
+            Slider(
+                value = valuePercent.toFloat(),
+                onValueChange = { onValueChange(it.roundToInt().coerceIn(minPercent, maxPercent)) },
+                valueRange = minPercent.toFloat()..maxPercent.toFloat(),
+                modifier = Modifier
+                    .weight(1f)
+                    .testTag("${tagPrefix}_slider"),
+                colors = SliderDefaults.colors(
+                    thumbColor = accent,
+                    activeTrackColor = accent,
+                    inactiveTrackColor = ObsidianOutline.copy(alpha = 0.55f)
+                )
+            )
+
+            FilledTonalIconButton(
+                onClick = { onValueChange((valuePercent + stepPercent).coerceIn(minPercent, maxPercent)) },
+                enabled = valuePercent < maxPercent,
+                colors = IconButtonDefaults.filledTonalIconButtonColors(
+                    containerColor = ObsidianCanvas,
+                    contentColor = Color.White,
+                    disabledContainerColor = ObsidianCanvas.copy(alpha = 0.45f),
+                    disabledContentColor = Color.White.copy(alpha = 0.35f)
+                ),
+                modifier = Modifier
+                    .minimumInteractiveComponentSize()
+                    .tvFocusHighlight(shape = CircleShape)
+                    .testTag("${tagPrefix}_plus")
+            ) {
+                Icon(imageVector = Icons.Rounded.Add, contentDescription = plusDescription)
+            }
+        }
+    }
+}
+
 

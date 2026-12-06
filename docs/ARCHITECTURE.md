@@ -1,6 +1,6 @@
-# CineStream Architecture & Codebase Guide (v1.41)
+# CineStream Architecture & Codebase Guide (v1.51)
 
-This document provides an end-to-end architectural reference for **CineStream v1.41** (`com.aistudio.cinestream.vqxkpm`), detailing how the app coordinates Jetpack Compose Material 3 UI, adaptive HTTP/3 Cronet + HTTP/2 OkHttp + WireGuard NordLynx networking, v1.41 hardware-safe **Android TV & Mobile `VideoResizeEngine`** (6 aspect/zoom modes including **Cinema 1.33× Zoom** & forced **16:9 / 4:3** with subtitle-safe `exo_content_frame` sizing), v1.40 zero-wait progressive range & resume-aware HLS prefetching (`#EXT-X-MAP`/`#EXT-X-KEY`, extensionless CDN detection, isolated `4 MB` external audio HLS prefetch, Up-Next manifest pre-warming, `1.25s` TTFF / `3.5s` rebuffer thresholds), Media3 + NextLib FFmpeg playback, `AudioSyncMediaSource` + `ExternalAudioMediaSource` (unbounded `±60 min` sync & JSON playlist auto-loading), Movie Collections with per-movie IMDb enrichment, 8×/4× resumable multi-quality/multi-audio offline downloads (including loaded external audio bundling via `offline_audio.json`), extraction-time HLS subtitle transcoding, multi-account cloud/LAN WebDAV, Room v4 + Android Keystore persistence, and zero-OOM memory engineering across both phones and 32-bit Android TVs.
+This document provides an end-to-end architectural reference for **CineStream v1.51** (`com.aistudio.cinestream.vqxkpm`, **91 Kotlin files / 48,927 LOC**, **`cinistream-v51.apk` 14.04 MB**), detailing how the app coordinates Jetpack Compose Material 3 UI, v1.51 **Video Frame-Freeze Detection & Surface-Safe Recovery (`VideoFreezeWatchdog`, slideshow/drop-choke & buffered-deadlock detection, synced `DecoderCounters.ensureUpdated()`, 140 ms surface-ready sequencing, `TextureView` HWC escape, forward keyframe hopping, preserved `lastKnownHwVideoDecoderName` blocklist, and 90s/seek recovery budget forgiveness)**, v1.49–v1.50 **Automatic Audio, Lip-Sync & Subtitle Drift Detector (`AutoSyncEngine`, `MkvSyncInspector`, `SpeechVadAudioProcessor`, `AutoSyncAlertPolicy`, `AutoSyncSection`, native embedded subtitle shifting in `AudioSyncMediaSource`, persistent DataStore ON/OFF toggle, and non-sticky 6s banner)**, v1.48 **Cold-Launch Safety Hardening (lazy `VideoFrameMetadataListener` attachment in `loadMedia()` and clean AGP v2 APK signing)**, v1.46 **Anywhere Subtitle Placement & Dual Opacity (`SubtitlePlacementEngine`, `SubtitlePositionPanel`)**, v1.45 **Auto-Switching `SurfaceView` ↔ GPU-Matrix `TextureView` `VideoResizeEngine` & `TvResizeControlPanel`**, v1.43–v1.44 **Netflix-Style Center Transport & Unified `AudioQualitySheet`**, adaptive HTTP/3 Cronet + HTTP/2 OkHttp + WireGuard NordLynx networking, v1.42 **Direct Signed CDN & Active-Mirror-First Multi-CDN Failover (`DownloadDiagnostics`)**, v1.40 zero-wait progressive range & resume-aware HLS prefetching, Media3 `1.11.1` + NextLib FFmpeg playback, `AudioSyncMediaSource` + `ExternalAudioMediaSource`, Movie Collections with per-movie IMDb enrichment, 8×/4×→1× resumable offline downloads with external audio bundling, extraction-time HLS subtitle transcoding, multi-account WebDAV/Jellyfin, Room v4 + Android Keystore persistence, and zero-OOM memory engineering across phones and 32-bit Android 9 TVs.
 
 ---
 
@@ -42,18 +42,22 @@ CineStream uses **MVVM with Unidirectional Data Flow (UDF)**, **constructor depe
 ┌───────────▼──────────────┐  ┌────────────▼──────────────┐  ┌───────────▼──────────────┐
 │  Playback & Net Engines  │  │  Ecosystem & Parsers      │  │   Persistence & Crypto   │
 │ • CinePlayerManager      │  │ • JsonPlaylistParser      │  │ • Room v4 (AppDatabase)  │
-│ • StreamingNetworkEngine │  │ • M3uPlaylistParser       │  │   - media_history        │
-│ • ParallelPrefetchEngine │  │ • XmltvEpgParser          │  │   - favorites            │
-│ • NordLynxEngine         │  │ • ImdbMetadataClient      │  │   - offline_downloads    │
-│ • NordVpnApiClient       │  │ • SubtitleMediaSourceBld  │  │   - network_servers      │
-│ • PrivateDnsAndVpnEngine │  │ • SecondarySubtitleEngine │  │ • DataStore Prefs        │
-│ • SmartVpnFailoverCoord. │  │ • LocalNetworkClient      │  │   (SubtitlePrefsRepo)    │
-│ • FrameDropAnalyzer      │  │ • OfflineDownloadManager  │  │ • CredentialVault        │
-│ • AudioSyncMediaSource   │  │ • LocalWebRemoteServer    │  │   (Keystore AES-256-GCM) │
-│ • ExternalAudioMediaSrc  │  │ • QrCodeMatrixGenerator   │  │ • DeviceSyncCodec        │
-│ • AudioVolumeBooster     │  │ • MediaFormatDetector     │  └──────────────────────────┘
-│ • VideoResizeEngine      │  │ • SubtitleHelper          │
-│ • CdnMirrorResolver      │  └───────────────────────────┘
+│ • VideoFreezeWatchdog    │  │ • M3uPlaylistParser       │  │   - media_history        │
+│ • AutoSyncEngine         │  │ • XmltvEpgParser          │  │   - favorites            │
+│ • MkvSyncInspector       │  │ • ImdbMetadataClient      │  │   - offline_downloads    │
+│ • SpeechVadAudioProc.    │  │ • SubtitleMediaSourceBld  │  │   - network_servers      │
+│ • StreamingNetworkEngine │  │ • SecondarySubtitleEngine │  │ • DataStore Prefs        │
+│ • ParallelPrefetchEngine │  │ • SubtitlePlacementEngine │  │   (SubtitlePrefsRepo:    │
+│ • NordLynxEngine         │  │ • LocalNetworkClient      │  │    autoSyncEnabled, etc.)│
+│ • NordVpnApiClient       │  │ • OfflineDownloadManager  │  │ • CredentialVault        │
+│ • PrivateDnsAndVpnEngine │  │ • DownloadDiagnostics     │  │   (Keystore AES-256-GCM) │
+│ • SmartVpnFailoverCoord. │  │ • LocalWebRemoteServer    │  │ • DeviceSyncCodec        │
+│ • FrameDropAnalyzer      │  │ • QrCodeMatrixGenerator   │  └──────────────────────────┘
+│ • AudioSyncMediaSource   │  │ • MediaFormatDetector     │
+│ • ExternalAudioMediaSrc  │  │ • SubtitleHelper          │
+│ • AudioVolumeBooster     │  └───────────────────────────┘
+│ • VideoResizeEngine      │
+│ • CdnMirrorResolver      │
 │ • MediaEdgeCache         │
 │ • MediaPlaybackService   │
 └──────────────────────────┘
@@ -97,7 +101,8 @@ User Taps Play (or JSON Playlist Item / Collection Movie / Series Episode with E
         │   │     ├── Tolerant TS flags (FLAG_ALLOW_NON_IDR_KEYFRAMES | DETECT_ACCESS_UNITS)   │
         │   │     └── FastStreamingLoadErrorHandlingPolicy (500 ms retry; instant 4xx fail)    │
         │   └─► AudioSyncMediaSource (AudioSyncMediaPeriod + AudioOffsetSampleStream)          │
-        │         └── Shifts embedded C.TRACK_TYPE_AUDIO PTS (±60 min, sample-boundary)        │
+        │         └── Shifts embedded C.TRACK_TYPE_AUDIO (±60m) & C.TRACK_TYPE_TEXT PTS        │
+        │             natively at the SampleStream boundary + records first-track PTS skew     │
         │                                                                                      │
         ├──[External Audio Lane(s) — v1.37–v1.40] (online URLs OR local file:// offline sidecar)
         │   ├─► Isolated externalAudioPrefetchManager (4 MB RAM cap, 2× HLS lookahead, 1 worker)
@@ -121,10 +126,14 @@ User Taps Play (or JSON Playlist Item / Collection Movie / Series Episode with E
         ├── DefaultTrackSelector (TV Stereo 2ch DSP, preferred languages, 1080p/9.5 Mbps TV cap,
         │     + automatic TrackSelectionOverride for external audio track when auto-selected)
         ├── DefaultLoadControl (1.25s TTFF / 3.5s rebuffer, 20–45 s window, 12–40 MB heap cap)
+        ├── VideoFreezeWatchdog (v1.51: synced DecoderCounters + callback + drops + buffered
+        │     deadlock -> 140 ms surface-safe Tier 1/2/3 recovery w/ TextureView & NEXT_SYNC)
+        ├── AutoSyncEngine + MkvSyncInspector + SpeechVadAudioProcessor (optional, ON/OFF toggle)
         ├── FrameDropAnalyzer + seamless display refresh-rate matching
         └── NextRenderersFactory (EXTENSION_RENDERER_MODE_ON, Selective Async/Sync Queueing)
               ├── Video: MediaCodec (HW, .low_latency blocked) ──fallback──► NextLib FFmpeg
-              └── Audio: MediaCodec / HDMI Passthrough / NextLib FFmpeg -> AudioVolumeBooster
+              └── Audio: MediaCodec / HDMI Passthrough / NextLib FFmpeg
+                    └── DefaultAudioSink [SpeechVadAudioProcessor (read-only)] -> AudioVolumeBooster
 ```
 
 ---
@@ -145,13 +154,18 @@ User Taps Play (or JSON Playlist Item / Collection Movie / Series Episode with E
 | `NetworkPrivacyState.kt` | `NetworkPrivacyUiState` modeling Private DNS mode, NordVPN login/key status, 118+ searchable locations, NordLynx WireGuard tunnel state, Smart Auto-VPN Failover, and live Cloudflare route probe results. |
 | `V24UiStates.kt` | Immutable UI states for `SecondarySubtitleUiState`, `EpgUiState`, `ChannelZapBannerState`, `WebRemoteUiState`, `LocalNetworkUiState`, `DownloadsUiState`, and `SyncBackupUiState`. |
 
-### Playback, Network, VPN & Ecosystem Engines (`com.example.player` — 28 files)
+### Playback, Network, VPN & Ecosystem Engines (`com.example.player` — 34 files)
 | File | Responsibility |
 | :--- | :--- |
-| `CinePlayerManager.kt` | Media3 `ExoPlayer` (`1.11.1`) wrapper owning `NextRenderersFactory`, `AudioSyncMediaSource`, `ExternalAudioMediaSource` (direct `DefaultDataSource.Factory` supporting both remote HTTP/3+HTTP/2 and local `file://` offline sidecar audio + `MergingMediaSource` with `clipDurations = true` + graceful audio failure recovery), `AdaptiveHttpDataSourceFactory`, `ParallelPrefetchDataSource`, `MediaEdgeCache`, `AudioVolumeBooster`, `FrameDropAnalyzer`, `QuicThroughputWatchdog`, multi-tier HW↔FFmpeg recovery, Multi-CDN failover, and `AnalyticsListener` telemetry. |
-| `VideoResizeEngine.kt` | Hardware-safe Android TV & Mobile video resize and zoom engine (`VideoSurfaceLayoutSpec`, `computeSurfaceLayoutSpec`, `buildHudFeedbackSubtitle`, `applyToPlayerView`). Resizes ONLY Media3's inner `exo_content_frame` (`AspectRatioFrameLayout`, `Gravity.CENTER`) and sets `ExoPlayer.videoScalingMode` (`SCALE_TO_FIT_WITH_CROPPING` for `Crop`/`Cinema 1.33×`, `RESIZE_MODE_FILL` on exact pixel bounds for forced `16:9` / `4:3`) while leaving sibling `exo_subtitles` pinned at `MATCH_PARENT` inside the 10% TV overscan-safe area and overriding to `FIT` during PiP. |
+| `CinePlayerManager.kt` | Media3 `ExoPlayer` (`1.11.1`) wrapper owning `NextRenderersFactory`, `AudioSyncMediaSource`, `ExternalAudioMediaSource` (direct `DefaultDataSource.Factory` supporting both remote HTTP/3+HTTP/2 and local `file://` offline sidecar audio + `MergingMediaSource` with `clipDurations = true` + graceful audio failure recovery), `AdaptiveHttpDataSourceFactory`, `ParallelPrefetchDataSource`, `MediaEdgeCache`, `AudioVolumeBooster`, `FrameDropAnalyzer`, `VideoFreezeWatchdog`, `AutoSyncEngine`, `SpeechVadAudioProcessor`, `QuicThroughputWatchdog`, multi-tier HW↔FFmpeg recovery, `TextureView` HWC deadlock fallback, Multi-CDN failover, and `AnalyticsListener` telemetry. |
+| `VideoFreezeWatchdog.kt` | **v1.51** dual-signal video freeze detector & 4-tier progressive recovery engine. Tracks both Media3 `onRenderedFirstFrame` / `onVideoFrameProcessingOffset` / `onDroppedVideoFrames` (`frameTickMs`) and real `ExoPlayer.videoDecoderCounters.renderedOutputBufferCount` (`renderedCount`). Evaluates every `750 ms` across 4 escalating recovery tiers (`2.5 s` decoder/surface nudge → `5.0 s` clean audio-preserving `seekTo(pos + 50 ms)` → `7.5 s` HW→FFmpeg `SOFTWARE` switch → `10.5 s` `TextureView` HWC deadlock escape) with cooldown gating and strict `shouldMonitor()` guards. |
+| `AutoSyncEngine.kt` | **v1.49–v1.50** automatic Audio/Subtitle/Lip-Sync engine combining Phase 1 container MKV inspection (`MkvSyncInspector`), Phase 2 live audio-vs-subtitle speech VAD cross-correlation (`SpeechVadAudioProcessor`), and Media3 audio-render drift. Includes `AutoSyncAlertPolicy` (`MIN_SUGGEST_MS = 120`, `MIN_CONFIDENCE = 0.65`, cooldown & user-dismiss memory), opt-in `autoSyncEnabled` toggle, and one-tap **Apply** / **Dismiss** / **Turn Off** actions. |
+| `MkvSyncInspector.kt` | Pure-Kotlin HTTP `206 Range` EBML/Matroska header & first-cluster inspector (zero native binary overhead) parsing `TimecodeScale`, `Tracks` (`CodecDelay`, `SeekPreRoll`, `DefaultDuration`), and first `Cluster` video/audio/subtitle `SimpleBlock` timestamps to measure container-level A/V and subtitle skew before playback starts. |
+| `SpeechVadAudioProcessor.kt` | Lightweight Media3 `BaseAudioProcessor` computing real-time RMS speech energy envelopes (`50 ms` buckets) inside the PCM audio pipeline to correlate spoken dialogue bursts against active subtitle cue timestamps without allocating per-frame buffers. |
+| `VideoResizeEngine.kt` | Hardware-safe Android TV & Mobile video resize and zoom engine (`VideoSurfaceLayoutSpec`, `computeSurfaceLayoutSpec`, `buildHudFeedbackSubtitle`, `applyToPlayerView`). Uses GPU-matrix transforms (`RESIZE_MODE_FIT`/`ZOOM`/`FILL` + `scaleX`/`scaleY` on `exo_content_frame`) and sets `ExoPlayer.videoScalingMode` while leaving sibling `exo_subtitles` pinned at `MATCH_PARENT` inside the 10% TV overscan-safe area and overriding to `FIT` during PiP. |
+| `SubtitlePlacementEngine.kt` | Computes overscan-safe bottom/top subtitle padding and responsive margins across phone portrait, landscape, foldable, Android TV 10% safe zones, and PiP mode without clipping captions during video zoom/aspect changes. |
 | `ExternalAudioMediaSource.kt` | Complete external audio URL engine containing `ExternalAudioUrlInspector` (strict `http(s)://` validation, `.m3u8`/`.mpd`/direct extension detection, `Content-Type` sniffing for `.mp3`, `.ac3`, `.eac3`, `.flac`, `.wav`, `.m4a`, and 2 KB `#EXTM3U` peek), `PlaylistAudioResolver` (resolves JSON playlist `PlaylistAudioSpec` lists, deduplicates, selects `default: true` or first track, and extracts initial `delayMs`), `AudioOnlyFilteringMediaSource` (strips foreign video/text tracks from muxed `.m3u8`, tags audio formats with `ext_audio_<id>`), and `ExternalAudioSyncMediaSource` (independent `prepare`/`seekToUs`/`continueLoading`/`discardBuffer`/`bufferedPositionUs` delay translation + `MergingMediaPeriod`-safe `readDiscontinuity()`). |
-| `AudioSyncMediaSource.kt` | Container- and codec-agnostic `WrappingMediaSource` (`AudioSyncMediaPeriod` + `AudioOffsetSampleStream`) shifting embedded `C.TRACK_TYPE_AUDIO` timestamps across HLS muxed `.ts` segments, HLS demuxed `#EXT-X-MEDIA:TYPE=AUDIO` segments, DASH, MKV, MP4, PCM, FFmpeg, and HDMI passthrough. |
+| `AudioSyncMediaSource.kt` | Container- and codec-agnostic `WrappingMediaSource` (`AudioSyncMediaPeriod` + `OffsetSampleStream`) shifting both embedded `C.TRACK_TYPE_AUDIO` and embedded `C.TRACK_TYPE_TEXT` timestamps across HLS muxed `.ts` segments, HLS demuxed `#EXT-X-MEDIA:TYPE=AUDIO` segments, DASH, MKV, MP4, PCM, FFmpeg, and HDMI passthrough. |
 | `StreamingNetworkEngine.kt` | Asynchronous Play Services Cronet HTTP/3 builder (rejecting `PROVIDER_NAME_FALLBACK`), `AdaptiveHttpDataSourceFactory`, `QuicThroughputWatchdog`, `FastDnsResolver` (IPv4-first 5-min cache + DoH), `FastStreamingLoadErrorHandlingPolicy`, and debounced `HEAD` origin + bounded `<= 64 KB` manifest pre-warming (`prewarmMediaManifest`). |
 | `ParallelPrefetchEngine.kt` | `HlsSegmentIndex` (resume-aware `#EXTINF` binary search, `#EXT-X-MAP` init + `#EXT-X-KEY` warm-up, extensionless CDN response detection), `StreamingPrefetchEntry`, `ParallelHlsPrefetchManager` (including `forExternalAudio()` 4 MB lane), and `ParallelPrefetchDataSource` (zero-wait chunk 0 streaming + lazy `256 KB` `206 Range` lookahead). |
 | `DecoderEngine.kt` | `VideoDecoderMode` (`AUTO`, `HARDWARE`, `SOFTWARE`), `DecoderFallbackHelper`, `.low_latency` WebRTC exclusion, Dolby Vision → HEVC fallback, H.264/lower-res track fallback picker, and `SmartMediaCodecSelector`. |
@@ -172,9 +186,10 @@ User Taps Play (or JSON Playlist Item / Collection Movie / Series Episode with E
 | `XmltvEpgParser.kt` | Streaming `.xml` / `.xml.gz` XMLTV parser matching channel IDs/names to compute live Now/Next programs and progress fractions. |
 | `ImdbMetadataClient.kt` | Extracts `tt\d+` IMDb IDs and hydrates poster artwork, ratings, and release years asynchronously (including every individual film inside Movie Collections). |
 | `LocalNetworkClient.kt` | Multi-account cloud/LAN media browser implementing RFC 4918 WebDAV `PROPFIND` (with same-origin redirect preservation, cross-origin `Authorization` stripping, XXE-disabled multi-`propstat` XML parsing, byte-for-byte UTF-8 Basic Auth, sibling subtitle auto-discovery, and connection testing) plus Jellyfin REST API browsing. |
-| `OfflineDownloadManager.kt` | Zero-permission app-private downloader (`filesDir/offline_downloads/`) with **8× parallel HLS** (AES-128, `#EXT-X-MAP`, `#EXT-X-BYTERANGE`, separate `#EXT-X-MEDIA:TYPE=AUDIO`) and **4× multi-chunk `206` progressive** engines, `download_state.json` checkpoint resume, automatic network-off & Wi-Fi ↔ Cellular recovery, Multi-Quality × Multi-Audio probing (`inspectDownloadOptions` + `mergeExternalAudioOptions`) surfacing loaded external audio tracks for HLS & progressive streams, and resumable external audio sidecar bundling (`ext_audio/` + canonical-path-checked `offline_audio.json` supporting `.mp3`, `.ac3`, `.eac3`, `.flac`, `.wav`, `.m4a`, etc. and external HLS `.m3u8` with zero Room schema migration). |
+| `OfflineDownloadManager.kt` | Zero-permission app-private downloader (`filesDir/offline_downloads/`) with **8× parallel HLS** (AES-128, `#EXT-X-MAP`, `#EXT-X-BYTERANGE`, separate `#EXT-X-MEDIA:TYPE=AUDIO`) and **4× multi-chunk `206` progressive** engines, `download_state.json` checkpoint resume, automatic network-off & Wi-Fi ↔ Cellular recovery, Multi-Quality × Multi-Audio probing (`inspectDownloadOptions` + `mergeExternalAudioOptions`), and resumable external audio sidecar bundling (`ext_audio/` + canonical-path-checked `offline_audio.json`). |
+| `DownloadDiagnostics.kt` | Classifies offline download failures (HTTP status, TLS/DNS/socket errors, disk space, manifest parse errors) into actionable user-facing diagnostics and retry hints. |
 | `MediaFormatDetector.kt` | Format detection, URL validation, title inference, and Media3 MIME mapping. |
-| `PlayerNetworkStats.kt` | Immutable telemetry snapshot (`PlayerNetworkStats`) and human-readable formatters (`PlayerStatsFormatter`). |
+| `PlayerNetworkStats.kt` | Immutable telemetry snapshot (`PlayerNetworkStats`) including `VideoHealth`, `VideoFreezeWatchdog` recovery tier/count, and `AutoSync` status plus human-readable formatters (`PlayerStatsFormatter`). |
 | `SeekBarScrubEngine.kt` | Touch drag and progressive D-pad hold scrubbing math (`±1m → ±2m → ±5m → ±10m`). |
 
 ### Phone-to-TV Web Remote (`com.example.remote`)
@@ -200,7 +215,7 @@ User Taps Play (or JSON Playlist Item / Collection Movie / Series Episode with E
   - `Type.kt`: Local bundled **Fraunces** (`R.font.fraunces`) for display/headlines, **DM Sans** (`R.font.dm_sans`) for titles/body/actions, and **JetBrains Mono** (`R.font.jetbrains_mono`) for telemetry/tags/timestamps.
   - `Theme.kt`: Material 3 `CineStreamDarkColorScheme` + crisp editorial `CineStreamShapes` (`4dp` / `8dp` / `12dp` / `16dp` / `22dp`).
 - **Home (`ui/home/`):** `HomeScreen.kt` (editorial hero reading `BuildConfig.VERSION_NAME`, unified hairline-divided Stream Dock, adaptive 2-column TV vs single-column phone layout), `ContinueWatchingRow.kt` (16:9 cinema stills), `HomeV24Sections.kt` (Quick Tools, Global Search, poster-backed Watchlist), `JsonPlaylistUi.kt`.
-- **Player (`ui/player/` — 17 files):** `PlayerScreen.kt` (wires `VideoResizeEngine` into `PlayerView` `update` + `OnLayoutChangeListener`, resets pinch zoom on mode cycle, and shows 1.8s `AspectRatioHudBadge`), `PlayerControlsOverlay.kt` (2-row zero-overflow mobile header with Download pill + Android TV Brightness pill right next to `Sub` + CinemaAmber-highlighted 6-mode Aspect/Zoom pill + Films/Next Film controls for Collections), `PlayerOverlaysV24.kt` (Up-Next, Skip Intro, Hold-2×, Dual Subtitles, Channel Zap EPG banner), `PlayerStatsOverlay.kt`, `CinemaSeekBar.kt` (with chapter ticks & A-B loop range), `PlayerGestures.kt` (Mobile vertical `BrightnessHudOverlay`, Android TV `TvBrightnessControlPanel` with 10%–150% dim/boost filter, `ZoomHudBadge`, and `AspectRatioHudBadge`), `VolumeBoostUi.kt`, `TracksSheet.kt` (unbounded `±60m` Audio Sync with `±5s`/`±1s`/`±50ms`/`±25ms` steppers + `ms`/`s`/`m` input, collapsible **+ Add Audio URL** composer, `[HLS]`/`[EXT]` badges & Remove buttons, plus Offline Download card), `SubtitleSheet.kt`, `CollectionDetailSheet.kt` (franchise films with per-movie IMDb metadata, `AUDIO`/`CC` badges, Play/Resume Next, and per-film downloads carrying playlist external audio), `DownloadQualitySheet.kt` (Multi-Quality × Multi-Audio picker surfacing embedded & **`Loaded`** external audio tracks with wrapping `FlowRow` badges and combined size estimates), `SeriesDetailSheet.kt`, `JsonPlaylistSheet.kt` (with Collections filter chip and `AUDIO` badges), `M3uPlaylistSheet.kt`, `NetworkPrivacySheet.kt`, `DownloadsSheet.kt` (live MB/s speed, Pause/Resume, network-wait banner), `LocalNetworkSheet.kt`.
+- **Player (`ui/player/` — 23 files):** `PlayerScreen.kt` (wires `VideoResizeEngine` with `playbackState.forceTextureView` escape, `SubtitlePlacementEngine`, non-sticky 6s `AutoSyncBanner`, `NetflixCenterTransport`, side-anchored `NetflixSideSeekHud`, `TvResizeControlPanel`, `SubtitlePositionPanel`, and `AudioQualitySheet`), `AutoSyncSection.kt` (Auto-Sync Detector card with persistent ON/OFF switch, MKV audit report, speech-to-subtitle correlation status, 1-tap Apply/Scan actions), `SubtitlePositionPanel.kt` (non-dimming auto-flipping live placement & dual-opacity bar), `TvResizeControlPanel.kt` (non-dimming Android TV 6-mode & `100%–160%` fine zoom bar), `NetflixPlayerTransport.kt`, `AudioQualitySheet.kt`, `NetflixPlayerHelpers.kt`, `PlayerControlsOverlay.kt`, `PlayerOverlaysV24.kt`, `PlayerStatsOverlay.kt` (with Video Health, rendered FPS, Auto-Sync summary, Audio Route & 1-tap Unfreeze pill), `CinemaSeekBar.kt`, `PlayerGestures.kt`, `VolumeBoostUi.kt`, `TracksSheet.kt` (with Unfreeze Video card, Auto-Sync section, unbounded `±60m` Audio Sync, `+ Add Audio URL`, and Offline Download card), `SubtitleSheet.kt` (with 16:9 live stage preview, Auto-Sync section, embedded/sidecar offset & styling), `CollectionDetailSheet.kt`, `DownloadQualitySheet.kt`, `SeriesDetailSheet.kt`, `JsonPlaylistSheet.kt`, `M3uPlaylistSheet.kt`, `NetworkPrivacySheet.kt`, `DownloadsSheet.kt`, `LocalNetworkSheet.kt`.
 - **Remote & Shared (`ui/remote/`, `ui/components/`, `ui/icons/`):** `WebRemoteSheet.kt`, `PosterMediaCard.kt`, `FormatBadge.kt`, `LocalFilePicker.kt`, `TvUtils.kt`, and compact local vector icons (`ExtendedRoundedIcons.kt` replacing the ~15 MB `material-icons-extended` DEX).
 
 ---

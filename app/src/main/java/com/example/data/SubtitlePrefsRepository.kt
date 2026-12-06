@@ -12,6 +12,8 @@ import com.example.model.AspectRatioMode
 import com.example.model.SubtitleAppearance
 import com.example.model.SubtitleBgPreset
 import com.example.model.SubtitleColorPreset
+import com.example.model.SubtitleHorizontalAlign
+import com.example.model.SubtitlePositionPreset
 import com.example.model.SubtitleTextSize
 import com.example.player.CredentialVault
 import com.example.player.NetworkTransportMode
@@ -64,6 +66,12 @@ class SubtitlePrefsRepository(private val context: Context) {
         val TEXT_SIZE = stringPreferencesKey("sub_text_size")
         val COLOR_PRESET = stringPreferencesKey("sub_color_preset")
         val BG_PRESET = stringPreferencesKey("sub_bg_preset")
+        val SUB_POSITION_PRESET = stringPreferencesKey("sub_position_preset")
+        val SUB_HORIZONTAL_ALIGN = stringPreferencesKey("sub_horizontal_align")
+        val SUB_X_PERCENT = intPreferencesKey("sub_x_percent")
+        val SUB_Y_PERCENT = intPreferencesKey("sub_y_percent")
+        val SUB_TEXT_OPACITY_PERCENT = intPreferencesKey("sub_text_opacity_percent")
+        val SUB_BG_OPACITY_PERCENT = intPreferencesKey("sub_bg_opacity_percent")
         val ASPECT_RATIO = stringPreferencesKey("aspect_ratio_mode")
         val JSON_PLAYLIST_URL = stringPreferencesKey("json_playlist_url")
         val JSON_PLAYLIST_URLS = stringPreferencesKey("json_playlist_urls")
@@ -91,9 +99,27 @@ class SubtitlePrefsRepository(private val context: Context) {
         val SEEK_INTERVAL_SECONDS = intPreferencesKey("seek_interval_seconds")
         val EPG_URL = stringPreferencesKey("epg_url")
         val AUTO_PLAY_UP_NEXT_ENABLED = booleanPreferencesKey("auto_play_up_next_enabled")
+        val AUTO_SYNC_ENABLED = booleanPreferencesKey("auto_sync_enabled")
     }
 
     val appearance: Flow<SubtitleAppearance> = context.cinePrefsDataStore.data.map { prefs ->
+        val bgPreset = prefs[Keys.BG_PRESET]
+            ?.let { runCatching { SubtitleBgPreset.valueOf(it) }.getOrNull() }
+            ?: SubtitleBgPreset.TRANSLUCENT
+        val xPct = (prefs[Keys.SUB_X_PERCENT] ?: SubtitleAppearance.DEFAULT_X_PERCENT)
+            .coerceIn(SubtitleAppearance.MIN_X_PERCENT, SubtitleAppearance.MAX_X_PERCENT)
+        val yPct = (prefs[Keys.SUB_Y_PERCENT] ?: SubtitleAppearance.DEFAULT_Y_PERCENT)
+            .coerceIn(SubtitleAppearance.MIN_Y_PERCENT, SubtitleAppearance.MAX_Y_PERCENT)
+        val align = prefs[Keys.SUB_HORIZONTAL_ALIGN]
+            ?.let { runCatching { SubtitleHorizontalAlign.valueOf(it) }.getOrNull() }
+            ?: SubtitleHorizontalAlign.CENTER
+        val positionPreset = prefs[Keys.SUB_POSITION_PRESET]
+            ?.let { runCatching { SubtitlePositionPreset.valueOf(it) }.getOrNull() }
+            ?: SubtitlePositionPreset.matchPresetOrCustom(xPct, yPct, align)
+        val textOpacity = (prefs[Keys.SUB_TEXT_OPACITY_PERCENT] ?: SubtitleAppearance.DEFAULT_TEXT_OPACITY_PERCENT)
+            .coerceIn(SubtitleAppearance.MIN_TEXT_OPACITY_PERCENT, SubtitleAppearance.MAX_TEXT_OPACITY_PERCENT)
+        val bgOpacity = (prefs[Keys.SUB_BG_OPACITY_PERCENT] ?: bgPreset.defaultOpacityPercent)
+            .coerceIn(SubtitleAppearance.MIN_BG_OPACITY_PERCENT, SubtitleAppearance.MAX_BG_OPACITY_PERCENT)
         SubtitleAppearance(
             textSize = prefs[Keys.TEXT_SIZE]
                 ?.let { runCatching { SubtitleTextSize.valueOf(it) }.getOrNull() }
@@ -101,9 +127,13 @@ class SubtitlePrefsRepository(private val context: Context) {
             colorPreset = prefs[Keys.COLOR_PRESET]
                 ?.let { runCatching { SubtitleColorPreset.valueOf(it) }.getOrNull() }
                 ?: SubtitleColorPreset.WHITE,
-            bgPreset = prefs[Keys.BG_PRESET]
-                ?.let { runCatching { SubtitleBgPreset.valueOf(it) }.getOrNull() }
-                ?: SubtitleBgPreset.TRANSLUCENT
+            bgPreset = bgPreset,
+            positionPreset = positionPreset,
+            horizontalAlign = align,
+            xPercent = xPct,
+            yPercent = yPct,
+            textOpacityPercent = textOpacity,
+            bgOpacityPercent = bgOpacity
         )
     }
 
@@ -162,6 +192,10 @@ class SubtitlePrefsRepository(private val context: Context) {
         prefs[Keys.AUTO_PLAY_UP_NEXT_ENABLED] ?: true
     }
 
+    val autoSyncEnabled: Flow<Boolean> = context.cinePrefsDataStore.data.map { prefs ->
+        prefs[Keys.AUTO_SYNC_ENABLED] ?: true
+    }
+
     suspend fun updateTextSize(size: SubtitleTextSize) {
         context.cinePrefsDataStore.edit { it[Keys.TEXT_SIZE] = size.name }
     }
@@ -171,7 +205,90 @@ class SubtitlePrefsRepository(private val context: Context) {
     }
 
     suspend fun updateBgPreset(bg: SubtitleBgPreset) {
-        context.cinePrefsDataStore.edit { it[Keys.BG_PRESET] = bg.name }
+        context.cinePrefsDataStore.edit { prefs ->
+            prefs[Keys.BG_PRESET] = bg.name
+            prefs[Keys.SUB_BG_OPACITY_PERCENT] = bg.defaultOpacityPercent
+        }
+    }
+
+    suspend fun updateSubtitlePositionPreset(preset: SubtitlePositionPreset) {
+        val target = if (preset == SubtitlePositionPreset.CUSTOM) {
+            SubtitlePositionPreset.BOTTOM_CENTER
+        } else {
+            preset
+        }
+        context.cinePrefsDataStore.edit { prefs ->
+            prefs[Keys.SUB_POSITION_PRESET] = target.name
+            prefs[Keys.SUB_HORIZONTAL_ALIGN] = target.align.name
+            prefs[Keys.SUB_X_PERCENT] = target.xPercent
+            prefs[Keys.SUB_Y_PERCENT] = target.yPercent
+        }
+    }
+
+    suspend fun updateSubtitlePositionXY(xPercent: Int, yPercent: Int) {
+        val clampedX = xPercent.coerceIn(SubtitleAppearance.MIN_X_PERCENT, SubtitleAppearance.MAX_X_PERCENT)
+        val clampedY = yPercent.coerceIn(SubtitleAppearance.MIN_Y_PERCENT, SubtitleAppearance.MAX_Y_PERCENT)
+        context.cinePrefsDataStore.edit { prefs ->
+            val currentAlign = prefs[Keys.SUB_HORIZONTAL_ALIGN]
+                ?.let { runCatching { SubtitleHorizontalAlign.valueOf(it) }.getOrNull() }
+                ?: SubtitleHorizontalAlign.CENTER
+            prefs[Keys.SUB_X_PERCENT] = clampedX
+            prefs[Keys.SUB_Y_PERCENT] = clampedY
+            prefs[Keys.SUB_POSITION_PRESET] = SubtitlePositionPreset
+                .matchPresetOrCustom(clampedX, clampedY, currentAlign)
+                .name
+        }
+    }
+
+    suspend fun updateSubtitleHorizontalAlign(align: SubtitleHorizontalAlign) {
+        context.cinePrefsDataStore.edit { prefs ->
+            val currentX = (prefs[Keys.SUB_X_PERCENT] ?: SubtitleAppearance.DEFAULT_X_PERCENT)
+                .coerceIn(SubtitleAppearance.MIN_X_PERCENT, SubtitleAppearance.MAX_X_PERCENT)
+            val currentY = (prefs[Keys.SUB_Y_PERCENT] ?: SubtitleAppearance.DEFAULT_Y_PERCENT)
+                .coerceIn(SubtitleAppearance.MIN_Y_PERCENT, SubtitleAppearance.MAX_Y_PERCENT)
+            prefs[Keys.SUB_HORIZONTAL_ALIGN] = align.name
+            prefs[Keys.SUB_POSITION_PRESET] = SubtitlePositionPreset
+                .matchPresetOrCustom(currentX, currentY, align)
+                .name
+        }
+    }
+
+    suspend fun updateSubtitleTextOpacity(percent: Int) {
+        val clamped = percent.coerceIn(
+            SubtitleAppearance.MIN_TEXT_OPACITY_PERCENT,
+            SubtitleAppearance.MAX_TEXT_OPACITY_PERCENT
+        )
+        context.cinePrefsDataStore.edit { it[Keys.SUB_TEXT_OPACITY_PERCENT] = clamped }
+    }
+
+    suspend fun updateSubtitleBgOpacity(percent: Int) {
+        val clamped = percent.coerceIn(
+            SubtitleAppearance.MIN_BG_OPACITY_PERCENT,
+            SubtitleAppearance.MAX_BG_OPACITY_PERCENT
+        )
+        context.cinePrefsDataStore.edit { prefs ->
+            prefs[Keys.SUB_BG_OPACITY_PERCENT] = clamped
+            val currentBg = prefs[Keys.BG_PRESET]
+                ?.let { runCatching { SubtitleBgPreset.valueOf(it) }.getOrNull() }
+                ?: SubtitleBgPreset.TRANSLUCENT
+            if (clamped == 0) {
+                prefs[Keys.BG_PRESET] = SubtitleBgPreset.TRANSPARENT.name
+            } else if (currentBg == SubtitleBgPreset.TRANSPARENT) {
+                prefs[Keys.BG_PRESET] = SubtitleBgPreset.TRANSLUCENT.name
+            }
+        }
+    }
+
+    suspend fun resetSubtitlePlacementAndOpacity() {
+        context.cinePrefsDataStore.edit { prefs ->
+            prefs[Keys.SUB_POSITION_PRESET] = SubtitlePositionPreset.BOTTOM_CENTER.name
+            prefs[Keys.SUB_HORIZONTAL_ALIGN] = SubtitleHorizontalAlign.CENTER.name
+            prefs[Keys.SUB_X_PERCENT] = SubtitleAppearance.DEFAULT_X_PERCENT
+            prefs[Keys.SUB_Y_PERCENT] = SubtitleAppearance.DEFAULT_Y_PERCENT
+            prefs[Keys.SUB_TEXT_OPACITY_PERCENT] = SubtitleAppearance.DEFAULT_TEXT_OPACITY_PERCENT
+            prefs[Keys.SUB_BG_OPACITY_PERCENT] = SubtitleAppearance.DEFAULT_BG_OPACITY_PERCENT
+            prefs[Keys.BG_PRESET] = SubtitleBgPreset.TRANSLUCENT.name
+        }
     }
 
     suspend fun updateAspectRatio(mode: AspectRatioMode) {
@@ -397,5 +514,9 @@ class SubtitlePrefsRepository(private val context: Context) {
 
     suspend fun updateAutoPlayUpNextEnabled(enabled: Boolean) {
         context.cinePrefsDataStore.edit { it[Keys.AUTO_PLAY_UP_NEXT_ENABLED] = enabled }
+    }
+
+    suspend fun updateAutoSyncEnabled(enabled: Boolean) {
+        context.cinePrefsDataStore.edit { it[Keys.AUTO_SYNC_ENABLED] = enabled }
     }
 }

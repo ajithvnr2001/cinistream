@@ -23,11 +23,16 @@ import com.example.model.StreamFormat
 import com.example.model.SubtitleAppearance
 import com.example.model.SubtitleBgPreset
 import com.example.model.SubtitleColorPreset
+import com.example.model.SubtitleHorizontalAlign
+import com.example.model.SubtitlePositionPreset
 import com.example.model.SubtitleTextSize
 import com.example.model.TrackOption
 import com.example.BuildConfig
 import com.example.player.AudioDelayMath
+import com.example.player.AutoSyncSnapshot
+import com.example.player.CdnMirrorResolver
 import com.example.player.CinePlayerManager
+import com.example.player.DownloadRuntimeMeta
 import com.example.player.DynamicSocksProxyManager
 import com.example.player.ExternalAudioUrlInspector
 import com.example.player.PlaylistAudioResolver
@@ -157,6 +162,7 @@ data class DownloadQualityPickerState(
     val format: StreamFormat = StreamFormat.AUTO,
     val posterUrl: String? = null,
     val headers: Map<String, String> = emptyMap(),
+    val mirrorUrls: List<String> = emptyList(),
     val options: List<DownloadQualityOption> = emptyList()
 )
 
@@ -221,6 +227,7 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
     val playbackState: StateFlow<PlayerPlaybackState> = playerManager.state
     val playbackProgressState: StateFlow<PlaybackProgressState> = playerManager.progressState
     val networkStats: StateFlow<PlayerNetworkStats> = playerManager.networkStats
+    val autoSyncState: StateFlow<AutoSyncSnapshot> = playerManager.autoSyncState
 
     val history: StateFlow<List<MediaHistoryEntity>> = historyRepo.history.stateIn(
         scope = viewModelScope,
@@ -298,6 +305,12 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
         initialValue = true
     )
 
+    val autoSyncEnabled: StateFlow<Boolean> = prefsRepo.autoSyncEnabled.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = true
+    )
+
     val favorites: StateFlow<List<FavoriteItemEntity>> = favoriteRepo.favorites.stateIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(5000),
@@ -311,6 +324,7 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
     )
 
     val downloadSpeeds: StateFlow<Map<Long, Long>> = offlineDownloadManager.downloadSpeeds
+    val downloadMeta: StateFlow<Map<Long, DownloadRuntimeMeta>> = offlineDownloadManager.downloadMeta
 
     val networkServers: StateFlow<List<NetworkServerEntity>> = networkServerDao.observeServers().stateIn(
         scope = viewModelScope,
@@ -433,6 +447,12 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
                 playerManager.syncNetworkStats()
             }
         }
+        playerManager.onVideoFreezeRecovery = { _, message ->
+            _uiState.update { it.copy(toastMessage = message) }
+            if (statsForNerdsEnabled.value) {
+                playerManager.syncNetworkStats()
+            }
+        }
         playerManager.onMediaEnded = {
             if (_sleepTimerState.value.mode == SleepTimerMode.END_OF_EPISODE) {
                 cancelSleepTimer(silent = true)
@@ -479,6 +499,10 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
         viewModelScope.launch {
             val savedNight = prefsRepo.nightModeAudioEnabled.first()
             playerManager.setNightModeAudio(savedNight)
+        }
+        viewModelScope.launch {
+            val savedAutoSync = prefsRepo.autoSyncEnabled.first()
+            playerManager.setAutoSyncEnabled(savedAutoSync)
         }
         viewModelScope.launch {
             val audioLang = prefsRepo.preferredAudioLanguage.first()
@@ -1291,7 +1315,8 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
                 format = movie.format,
                 posterUrl = movie.imageUrl ?: collection.imageUrl,
                 headers = movie.headers,
-                externalAudios = externalCandidates
+                externalAudios = externalCandidates,
+                mirrorUrls = movie.mirrors
             )
         }
     }
@@ -1375,6 +1400,23 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
             }
         }
         StreamingNetworkEngine.prewarmOrigin(firstUrl, playerManager.okHttpClient)
+    }
+
+    fun playPreviousEpisode() {
+        val session = _uiState.value.activeSession ?: return
+        val seriesId = session.seriesItemId ?: return
+        val container = _jsonPlaylistState.value.allItems.firstOrNull { it.id == seriesId } ?: return
+        if (container.isCollection) {
+            val prevMovie = container.findPreviousCollectionMovie(session.episodeId) ?: return
+            _uiState.update { it.copy(toastMessage = "Playing ${prevMovie.title}") }
+            playCollectionMovie(container, prevMovie)
+            return
+        }
+        val prevEp = container.findPreviousEpisode(session.episodeId) ?: return
+        _uiState.update {
+            it.copy(toastMessage = "Playing ${prevEp.codeLabel} — ${prevEp.title}")
+        }
+        playSeriesEpisode(container, prevEp)
     }
 
     fun playNextEpisode() {
@@ -2390,6 +2432,7 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
         }
         val restoredAudioDelay = AudioDelayMath.clampDelayMs(effectiveInitialAudioDelay)
         playerManager.setAudioDelayMs(restoredAudioDelay, realignPlayback = false)
+        playerManager.setEmbeddedSubtitleDelayMs(restoredSubOffset, realignPlayback = false)
 
         val session = ActiveMediaSession(
             title = title,
@@ -2649,14 +2692,12 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
 
     fun adjustSubtitleOffset(deltaMs: Long) {
         val currentSession = _uiState.value.activeSession ?: return
-        if (currentSession.externalSubtitles.isEmpty()) return
         val newOffset = AudioDelayMath.clampDelayMs(currentSession.subtitleOffsetMs + deltaMs)
         applySubtitleOffset(currentSession, newOffset)
     }
 
     fun setSubtitleOffset(offsetMs: Long) {
         val currentSession = _uiState.value.activeSession ?: return
-        if (currentSession.externalSubtitles.isEmpty()) return
         applySubtitleOffset(currentSession, AudioDelayMath.clampDelayMs(offsetMs))
     }
 
@@ -2668,31 +2709,97 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
 
     private fun applySubtitleOffset(session: ActiveMediaSession, newOffsetMs: Long) {
         viewModelScope.launch {
-            val resumePos = playerManager.player.currentPosition.coerceAtLeast(0L)
-            val wasPlaying = playerManager.player.playWhenReady
             val updatedSession = session.copy(subtitleOffsetMs = newOffsetMs)
             _uiState.update { it.copy(activeSession = updatedSession) }
 
-            val resolvedPairs = updatedSession.externalSubtitles.map { sub ->
-                sub to subtitleHelper.resolvePlayableSubtitleUri(sub, newOffsetMs)
+            if (updatedSession.externalSubtitles.isEmpty()) {
+                // Embedded subtitle (MKV VobSub/PGS/SRT/ASS, MP4, HLS): shift directly in SampleStream with zero reload!
+                playerManager.setEmbeddedSubtitleDelayMs(newOffsetMs, realignPlayback = true)
+            } else {
+                val resumePos = playerManager.player.currentPosition.coerceAtLeast(0L)
+                val wasPlaying = playerManager.player.playWhenReady
+                playerManager.setEmbeddedSubtitleDelayMs(newOffsetMs, realignPlayback = false)
+                val resolvedPairs = updatedSession.externalSubtitles.map { sub ->
+                    sub to subtitleHelper.resolvePlayableSubtitleUri(sub, newOffsetMs)
+                }
+                playerManager.loadMedia(
+                    mediaUri = updatedSession.sourceUri,
+                    format = updatedSession.format,
+                    externalSubtitles = resolvedPairs,
+                    startPositionMs = resumePos,
+                    autoPlay = wasPlaying,
+                    autoSelectSubtitleId = updatedSession.externalSubtitles.lastOrNull()?.id,
+                    mirrors = updatedSession.mirrors,
+                    headers = updatedSession.headers,
+                    externalAudios = updatedSession.externalAudios
+                )
             }
-            playerManager.loadMedia(
-                mediaUri = updatedSession.sourceUri,
-                format = updatedSession.format,
-                externalSubtitles = resolvedPairs,
-                startPositionMs = resumePos,
-                autoPlay = wasPlaying,
-                autoSelectSubtitleId = updatedSession.externalSubtitles.lastOrNull()?.id,
-                mirrors = updatedSession.mirrors,
-                headers = updatedSession.headers,
-                externalAudios = updatedSession.externalAudios
-            )
             historyRepo.saveSyncOffsets(
                 sourceUri = updatedSession.sourceUri,
                 subtitleOffsetMs = newOffsetMs,
                 audioDelayMs = playbackState.value.audioDelayMs
             )
         }
+    }
+
+    fun setAutoSyncEnabled(enabled: Boolean) {
+        playerManager.setAutoSyncEnabled(enabled)
+        viewModelScope.launch {
+            prefsRepo.updateAutoSyncEnabled(enabled)
+        }
+        _uiState.update {
+            it.copy(
+                toastMessage = if (enabled) {
+                    "Auto-Sync Detector enabled"
+                } else {
+                    "Auto-Sync Detector turned off"
+                }
+            )
+        }
+    }
+
+    fun recordSubtitleCueState(hasActiveCues: Boolean) {
+        playerManager.recordSubtitleCueState(hasActiveCues)
+    }
+
+    fun triggerAutoSyncScan() {
+        playerManager.triggerAutoSyncScanNow()
+    }
+
+    fun applyAutoSyncToAudio(targetDelayMs: Long) {
+        val clamped = AudioDelayMath.clampDelayMs(targetDelayMs)
+        setAudioDelay(clamped)
+        _uiState.update {
+            it.copy(toastMessage = "Audio sync applied: ${AudioDelayMath.formatDelayLabel(clamped)}")
+        }
+    }
+
+    fun applyAutoSyncToSubtitles(targetOffsetMs: Long) {
+        val clamped = AudioDelayMath.clampDelayMs(targetOffsetMs)
+        setSubtitleOffset(clamped)
+        _uiState.update {
+            it.copy(toastMessage = "Subtitle sync applied: ${AudioDelayMath.formatDelayLabel(clamped)}")
+        }
+    }
+
+    fun toggleProgressiveFpsDriftFix() {
+        val next = !autoSyncState.value.progressiveFpsDriftActive
+        playerManager.setProgressiveFpsDriftCompensation(next)
+        _uiState.update {
+            it.copy(
+                toastMessage = if (next) {
+                    "24→23.976 FPS progressive drift tracking enabled"
+                } else {
+                    "Progressive FPS drift tracking disabled"
+                }
+            )
+        }
+    }
+
+    fun applyBluetoothLipSyncPreset() {
+        val route = autoSyncState.value.audioOutputRoute
+        val presetMs = -(route.typicalLatencyMs.takeIf { it > 0L } ?: 200L)
+        applyAutoSyncToAudio(presetMs)
     }
 
     fun adjustAudioDelay(deltaMs: Long) {
@@ -2813,10 +2920,38 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
         viewModelScope.launch { prefsRepo.updateBgPreset(bg) }
     }
 
+    fun updateSubtitlePositionPreset(preset: SubtitlePositionPreset) {
+        viewModelScope.launch { prefsRepo.updateSubtitlePositionPreset(preset) }
+    }
+
+    fun updateSubtitlePositionXY(xPercent: Int, yPercent: Int) {
+        viewModelScope.launch { prefsRepo.updateSubtitlePositionXY(xPercent, yPercent) }
+    }
+
+    fun updateSubtitleHorizontalAlign(align: SubtitleHorizontalAlign) {
+        viewModelScope.launch { prefsRepo.updateSubtitleHorizontalAlign(align) }
+    }
+
+    fun updateSubtitleTextOpacity(percent: Int) {
+        viewModelScope.launch { prefsRepo.updateSubtitleTextOpacity(percent) }
+    }
+
+    fun updateSubtitleBgOpacity(percent: Int) {
+        viewModelScope.launch { prefsRepo.updateSubtitleBgOpacity(percent) }
+    }
+
+    fun resetSubtitlePlacementAndOpacity() {
+        viewModelScope.launch { prefsRepo.resetSubtitlePlacementAndOpacity() }
+    }
+
     fun cycleAspectRatio() {
         val modes = AspectRatioMode.entries
         val next = modes[(modes.indexOf(aspectRatioMode.value) + 1) % modes.size]
         viewModelScope.launch { prefsRepo.updateAspectRatio(next) }
+    }
+
+    fun setAspectRatioMode(mode: AspectRatioMode) {
+        viewModelScope.launch { prefsRepo.updateAspectRatio(mode) }
     }
 
     fun togglePinHistoryItem(item: MediaHistoryEntity) {
@@ -3121,9 +3256,16 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
         playerManager.setTemporarySpeed(if (active) 2.0f else null)
     }
 
-    fun skipIntro() {
-        playerManager.seekBy(85_000L)
-        _uiState.update { it.copy(toastMessage = "Skipped intro (+85s)") }
+    fun unfreezeVideo() {
+        playerManager.manualUnfreezeVideo()
+    }
+
+    fun setVideoSurfaceBackgrounded(backgrounded: Boolean) {
+        playerManager.setVideoSurfaceBackgrounded(backgrounded)
+    }
+
+    fun notifyVideoSurfaceTransition() {
+        playerManager.notifyVideoSurfaceTransition()
     }
 
     // ==================== V1.24: A-B LOOP & CHAPTER MARKERS ====================
@@ -3497,8 +3639,16 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
             _uiState.update { it.copy(toastMessage = "Already playing from local storage") }
             return
         }
-        val existing = offlineDownloads.value.firstOrNull {
-            it.sourceUrl.equals(session.sourceUri.trim(), ignoreCase = true)
+        val orderedMirrors = CdnMirrorResolver.orderActiveMirrorFirst(
+            primaryUrl = session.sourceUri,
+            activeUrl = playerManager.getActiveResolvedUrl(),
+            itemMirrors = playerManager.getActiveCandidateUrls() + session.mirrors
+        )
+        val activeStartUrl = orderedMirrors.firstOrNull() ?: session.sourceUri.trim()
+        val backupMirrors = orderedMirrors.drop(1)
+
+        val existing = offlineDownloads.value.firstOrNull { dl ->
+            orderedMirrors.any { candidate -> dl.sourceUrl.equals(candidate, ignoreCase = true) }
         }
         if (existing != null) {
             if (existing.status == OfflineDownloadManager.STATUS_DOWNLOADING ||
@@ -3512,7 +3662,7 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
             if (existing.status == OfflineDownloadManager.STATUS_PAUSED ||
                 existing.status == OfflineDownloadManager.STATUS_FAILED
             ) {
-                resumeOfflineDownload(existing.id, session.headers)
+                resumeOfflineDownload(existing.id, session.headers, orderedMirrors)
                 return
             }
             if (existing.status == OfflineDownloadManager.STATUS_COMPLETED &&
@@ -3543,14 +3693,20 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
                 isCurrentlyActive = isSelected
             )
         }
+        val resolvedFormat = CdnMirrorResolver.resolveMirrorStreamFormat(
+            targetUrl = activeStartUrl,
+            fallbackFormat = session.format,
+            isFailoverSwitch = !activeStartUrl.equals(session.sourceUri.trim(), ignoreCase = true)
+        )
         requestDownloadWithOptionalQualityCheck(
             title = session.title,
-            url = session.sourceUri,
-            format = session.format,
+            url = activeStartUrl,
+            format = resolvedFormat,
             posterUrl = session.posterUrl,
             headers = session.headers,
             durationMs = durationMs,
-            externalAudios = externalCandidates
+            externalAudios = externalCandidates,
+            mirrorUrls = backupMirrors
         )
     }
 
@@ -3560,16 +3716,21 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
         format: StreamFormat = StreamFormat.AUTO,
         posterUrl: String? = null,
         headers: Map<String, String> = emptyMap(),
-        externalAudios: List<DownloadExternalAudioCandidate> = emptyList()
+        externalAudios: List<DownloadExternalAudioCandidate> = emptyList(),
+        mirrorUrls: List<String> = emptyList()
     ) {
-        val existing = offlineDownloads.value.firstOrNull {
-            it.sourceUrl.equals(url.trim(), ignoreCase = true)
+        val orderedMirrors = CdnMirrorResolver.buildCandidateUrls(
+            primaryUrl = url,
+            itemMirrors = mirrorUrls
+        )
+        val existing = offlineDownloads.value.firstOrNull { dl ->
+            orderedMirrors.any { candidate -> dl.sourceUrl.equals(candidate, ignoreCase = true) }
         }
         if (existing != null &&
             (existing.status == OfflineDownloadManager.STATUS_PAUSED ||
                 existing.status == OfflineDownloadManager.STATUS_FAILED)
         ) {
-            resumeOfflineDownload(existing.id, headers)
+            resumeOfflineDownload(existing.id, headers, orderedMirrors)
             return
         }
         requestDownloadWithOptionalQualityCheck(
@@ -3579,7 +3740,8 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
             posterUrl = posterUrl,
             headers = headers,
             durationMs = 0L,
-            externalAudios = externalAudios
+            externalAudios = externalAudios,
+            mirrorUrls = mirrorUrls
         )
     }
 
@@ -3590,7 +3752,8 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
         posterUrl: String?,
         headers: Map<String, String>,
         durationMs: Long,
-        externalAudios: List<DownloadExternalAudioCandidate> = emptyList()
+        externalAudios: List<DownloadExternalAudioCandidate> = emptyList(),
+        mirrorUrls: List<String> = emptyList()
     ) {
         val trimmedUrl = url.trim()
         val pathLower = trimmedUrl.substringBefore('?').substringBefore('#').lowercase()
@@ -3609,20 +3772,32 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
             pathLower.endsWith(".ogg") ||
             pathLower.endsWith(".wav")
         val activeSessionMatches = _uiState.value.activeSession?.sourceUri?.trim()
-            .equals(trimmedUrl, ignoreCase = true)
+            .equals(trimmedUrl, ignoreCase = true) ||
+            playerManager.getActiveResolvedUrl()?.trim().equals(trimmedUrl, ignoreCase = true)
         val pState = playerManager.state.value
         val activeHasMultipleTracks = activeSessionMatches &&
             (pState.videoTracks.size >= 2 || pState.audioTracks.size >= 2)
         val hasLoadedExternalAudio = externalAudios.isNotEmpty()
+        val anyMirrorLooksHls = mirrorUrls.any {
+            it.contains(".m3u8", ignoreCase = true) || it.contains("format=m3u8", ignoreCase = true)
+        }
         val isHlsCandidate = format == StreamFormat.HLS ||
             format == StreamFormat.M3U8 ||
             trimmedUrl.contains(".m3u8", ignoreCase = true) ||
+            anyMirrorLooksHls ||
             (format == StreamFormat.AUTO && !isKnownProgressiveExt) ||
             activeHasMultipleTracks ||
             hasLoadedExternalAudio
 
         if (!isHlsCandidate) {
-            offlineDownloadManager.enqueueDownload(title, trimmedUrl, format, posterUrl, headers)
+            offlineDownloadManager.enqueueDownload(
+                title = title,
+                sourceUrl = trimmedUrl,
+                format = format,
+                posterUrl = posterUrl,
+                headers = headers,
+                mirrorUrls = mirrorUrls
+            )
             _uiState.update { it.copy(toastMessage = "Downloading \"$title\" for offline playback") }
             return
         }
@@ -3636,6 +3811,7 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
             format = format,
             posterUrl = posterUrl,
             headers = headers,
+            mirrorUrls = mirrorUrls,
             options = emptyList()
         )
         qualityProbeJob = viewModelScope.launch {
@@ -3644,7 +3820,8 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
                 format = format,
                 headers = headers,
                 durationMs = durationMs,
-                externalAudios = externalAudios
+                externalAudios = externalAudios,
+                mirrorUrls = mirrorUrls
             )
             // Only proceed if user hasn't dismissed the sheet while probing
             if (!_downloadQualityPickerState.value.isOpen) return@launch
@@ -3660,7 +3837,8 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
                     format = format,
                     posterUrl = posterUrl,
                     headers = headers,
-                    selectedQuality = options.firstOrNull()
+                    selectedQuality = options.firstOrNull(),
+                    mirrorUrls = mirrorUrls
                 )
                 _uiState.update { it.copy(toastMessage = "Downloading \"$title\" for offline playback") }
             }
@@ -3678,7 +3856,8 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
             format = state.format,
             posterUrl = state.posterUrl,
             headers = state.headers,
-            selectedQuality = option
+            selectedQuality = option,
+            mirrorUrls = state.mirrorUrls
         )
         _uiState.update {
             it.copy(toastMessage = "Downloading \"${state.title}\" (${option.label})")
@@ -3695,8 +3874,12 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
         _uiState.update { it.copy(toastMessage = "Download paused — progress saved") }
     }
 
-    fun resumeOfflineDownload(downloadId: Long, headers: Map<String, String> = emptyMap()) {
-        offlineDownloadManager.resumeDownload(downloadId, headers)
+    fun resumeOfflineDownload(
+        downloadId: Long,
+        headers: Map<String, String> = emptyMap(),
+        mirrorUrls: List<String> = emptyList()
+    ) {
+        offlineDownloadManager.resumeDownload(downloadId, headers, mirrorUrls)
         _uiState.update { it.copy(toastMessage = "Resuming download from saved progress") }
     }
 

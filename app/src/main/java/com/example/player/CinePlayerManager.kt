@@ -3,13 +3,17 @@ package com.example.player
 import android.app.ActivityManager
 import android.content.Context
 import android.content.pm.PackageManager
+import android.media.MediaFormat
 import android.net.Uri
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
+import androidx.media3.common.Effect
+import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
@@ -17,17 +21,21 @@ import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
+import androidx.media3.common.VideoFrameProcessingException
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.exoplayer.DecoderReuseEvaluation
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.Renderer
 import androidx.media3.exoplayer.SeekParameters
 import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.hls.DefaultHlsExtractorFactory
 import androidx.media3.exoplayer.hls.HlsMediaSource
+import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.LoadEventInfo
 import androidx.media3.exoplayer.source.MediaLoadData
@@ -37,7 +45,11 @@ import androidx.media3.exoplayer.trackselection.AdaptiveTrackSelection
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.exoplayer.upstream.DefaultAllocator
 import androidx.media3.exoplayer.upstream.DefaultBandwidthMeter
+import androidx.media3.exoplayer.video.MediaCodecVideoRenderer
+import androidx.media3.exoplayer.video.PlaybackVideoGraphWrapper
 import androidx.media3.exoplayer.video.VideoFrameMetadataListener
+import androidx.media3.exoplayer.video.VideoFrameReleaseControl
+import androidx.media3.exoplayer.video.VideoRendererEventListener
 import androidx.media3.extractor.DefaultExtractorsFactory
 import androidx.media3.extractor.ts.DefaultTsPayloadReaderFactory
 import com.example.CineStreamApplication
@@ -111,7 +123,8 @@ data class PlayerPlaybackState(
     val audioDelayMs: Long = 0L,
     val isExternalAudioActive: Boolean = false,
     val nightModeAudioEnabled: Boolean = false,
-    val temporarySpeedActive: Boolean = false
+    val temporarySpeedActive: Boolean = false,
+    val hdrToneMappingState: HdrToneMappingState = HdrToneMappingState()
 )
 
 @OptIn(UnstableApi::class)
@@ -130,7 +143,7 @@ class CinePlayerManager(context: Context) {
         const val SAFE_LARGE_HEAP_BACK_BUFFER_MS = 5_000
         const val TV_SAFE_MAX_VIDEO_WIDTH = 1920
         const val TV_SAFE_MAX_VIDEO_HEIGHT = 1080
-        const val TV_SAFE_MAX_VIDEO_BITRATE = 9_500_000
+        const val TV_SAFE_MAX_VIDEO_BITRATE = 12_000_000
         const val TV_INITIAL_WIFI_BITRATE_BPS = 6_000_000L
         const val MOBILE_INITIAL_WIFI_BITRATE_BPS = 10_000_000L
         const val ETHERNET_INITIAL_BITRATE_BPS = 12_000_000L
@@ -168,8 +181,14 @@ class CinePlayerManager(context: Context) {
 
     private val appContext: Context = context.applicationContext
 
-    private val isTelevisionDevice: Boolean =
-        context.packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK)
+    private val isTelevisionDevice: Boolean = run {
+        val pm = context.packageManager
+        val uiModeType = context.resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_TYPE_MASK
+        @Suppress("DEPRECATION")
+        val hasTvFeature = pm.hasSystemFeature(PackageManager.FEATURE_LEANBACK) ||
+            pm.hasSystemFeature(PackageManager.FEATURE_TELEVISION)
+        hasTvFeature || uiModeType == android.content.res.Configuration.UI_MODE_TYPE_TELEVISION
+    }
 
     private val isConstrainedDevice: Boolean = run {
         val activityManager = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
@@ -201,12 +220,23 @@ class CinePlayerManager(context: Context) {
             .writeTimeout(20, TimeUnit.SECONDS)
             .build()
 
+    // Probe TV display resolution safely (supports Robolectric & Android 7-16) so 720p HD-Ready
+    // TVs like LEDTV32HD lock stably onto 1280x720 (`h264_720`) without oscillating 1080p <-> 480p.
+    private val tvVideoAbrCap: TvVideoAbrCap = run {
+        val dm = appContext.resources.displayMetrics
+        MultiCodecAbrPolicy.computeTvVideoCap(dm.widthPixels, dm.heightPixels)
+    }
+
     // Explicit BandwidthMeter shared between HTTP/3 Cronet / HTTP/2 OkHttp and ExoPlayer.
-    // Tuned initial Wi-Fi/Ethernet estimates start frame 1 cleanly in HD instead of 480p.
+    // Tuned initial Wi-Fi/Ethernet estimates start frame 1 cleanly in native HD without overshooting.
     private val bandwidthMeter = DefaultBandwidthMeter.Builder(context)
         .setInitialBitrateEstimate(
             C.NETWORK_TYPE_WIFI,
-            computeInitialWifiBitrateEstimate(isTelevisionDevice || isConstrainedDevice)
+            if (isTelevisionDevice || isConstrainedDevice) {
+                tvVideoAbrCap.initialWifiBitrateBps
+            } else {
+                computeInitialWifiBitrateEstimate(false)
+            }
         )
         .setInitialBitrateEstimate(C.NETWORK_TYPE_ETHERNET, ETHERNET_INITIAL_BITRATE_BPS)
         .setInitialBitrateEstimate(C.NETWORK_TYPE_4G, 5_000_000L)
@@ -334,18 +364,32 @@ class CinePlayerManager(context: Context) {
         )
         .build()
 
-    // TV-aware ABR & Stereo audio track selector:
-    // - On Android TV / constrained RAM devices: prefers 2ch Stereo (hardware DSP, eliminating 7.1 SW AAC
-    //   underruns on 32-bit Cortex-A53 CPUs), caps auto-selected video to 1080p / 9.5 Mbps (preventing
-    //   18 Mbps orig streams from starving), and uses faster ABR downshifts (maxDecrease = 10s, 0.70 fraction).
-    // - Always sets exceed constraints = true so 5.1/7.1-only or single-track streams still play seamlessly.
+    // Probe display HDR/Dolby Vision capabilities early so TrackSelector can prefer clean H.264
+    // SDR ladders on non-DV displays and TVs while leaving 4K HEVC `orig` available manually.
+    private val displayHdrProfile: DisplayHdrProfile = DisplayHdrProfile.probe(appContext)
 
+    // Stationary SurfaceView policy: Android TVs and legacy API <= 29 chipsets (Amlogic/MediaTek/
+    // Realtek OMX) throw fatal `ACodec: cannot change usage from 0x402933 to 0x402b00` crashes on
+    // live SurfaceView <-> TextureView swaps or rapid surface detach/recreate churn.
+    private val useStationarySurfacePolicy: Boolean =
+        isTelevisionDevice || Build.VERSION.SDK_INT <= Build.VERSION_CODES.Q
+
+    // TV-aware strict codec-family ABR & Stereo audio track selector:
+    // - Disables MixedMimeType and NonSeamless ABR globally so manifests mixing H.264 360p-1080p
+    //   with 4K 10-bit HEVC/DV `orig` (different codec & segment duration) NEVER thrash decoders.
+    // - Prefers H.264 (`video/avc`) on TVs / non-DV screens while leaving 4K HEVC manually selectable.
+    // - On Android TV / constrained RAM devices: prefers 2ch Stereo and caps auto ABR to 1080p / 12 Mbps.
+    // - Always sets exceed constraints = true so single-track 4K or 5.1-only streams still play.
+
+    // Wide anti-oscillation ABR hysteresis on Android TV / constrained devices:
+    // 25s buffer required before stepping UP vs 8s before stepping DOWN creates a 17s deadband
+    // that completely eliminates 1-3s 1080p <-> 480p `amcodec: [codec_reset]` bouncing.
     private val adaptiveTrackSelectionFactory = if (isTelevisionDevice || isConstrainedDevice) {
         AdaptiveTrackSelection.Factory(
-            /* minDurationForQualityIncreaseMs = */ 10_000,
-            /* maxDurationForQualityDecreaseMs = */ 10_000,
-            /* minDurationToRetainAfterDiscardMs = */ 25_000,
-            /* bandwidthFraction = */ 0.70f
+            /* minDurationForQualityIncreaseMs = */ MultiCodecAbrPolicy.TV_ABR_MIN_DURATION_FOR_QUALITY_INCREASE_MS,
+            /* maxDurationForQualityDecreaseMs = */ MultiCodecAbrPolicy.TV_ABR_MAX_DURATION_FOR_QUALITY_DECREASE_MS,
+            /* minDurationToRetainAfterDiscardMs = */ MultiCodecAbrPolicy.TV_ABR_MIN_DURATION_TO_RETAIN_AFTER_DISCARD_MS,
+            /* bandwidthFraction = */ MultiCodecAbrPolicy.TV_ABR_BANDWIDTH_FRACTION
         )
     } else {
         AdaptiveTrackSelection.Factory()
@@ -353,18 +397,28 @@ class CinePlayerManager(context: Context) {
 
     private val trackSelector = DefaultTrackSelector(context, adaptiveTrackSelectionFactory).apply {
         val preferredLang = Locale.getDefault().language.takeIf { it.isNotBlank() } ?: "en"
+        val preferH264Ladder = MultiCodecAbrPolicy.shouldPreferH264Ladder(
+            isTvOrConstrained = isTelevisionDevice || isConstrainedDevice,
+            displaySupportsHdr = displayHdrProfile.supportsHdr10 || displayHdrProfile.supportsHlg,
+            displaySupportsDolbyVision = displayHdrProfile.supportsDolbyVision
+        )
         val builder = buildUponParameters()
             .setPreferredAudioLanguage(preferredLang)
-            .setAllowVideoMixedMimeTypeAdaptiveness(true)
-            .setAllowVideoNonSeamlessAdaptiveness(true)
+            .setAllowVideoMixedMimeTypeAdaptiveness(false)
+            .setAllowVideoNonSeamlessAdaptiveness(false)
             .setExceedVideoConstraintsIfNecessary(true)
             .setExceedAudioConstraintsIfNecessary(true)
+
+        val preferredMimes = MultiCodecAbrPolicy.preferredVideoMimeTypes(preferH264Ladder)
+        if (preferredMimes.isNotEmpty()) {
+            builder.setPreferredVideoMimeTypes(*preferredMimes)
+        }
 
         if (isTelevisionDevice || isConstrainedDevice) {
             builder
                 .setMaxAudioChannelCount(2)
-                .setMaxVideoSize(TV_SAFE_MAX_VIDEO_WIDTH, TV_SAFE_MAX_VIDEO_HEIGHT)
-                .setMaxVideoBitrate(TV_SAFE_MAX_VIDEO_BITRATE)
+                .setMaxVideoSize(tvVideoAbrCap.maxWidth, tvVideoAbrCap.maxHeight)
+                .setMaxVideoBitrate(tvVideoAbrCap.maxBitrateBps)
         }
         parameters = builder.build()
     }
@@ -377,7 +431,9 @@ class CinePlayerManager(context: Context) {
     private var pendingAudioRealignAnchorMs: Long? = null
     private var pendingAudioRealignSetAtMs: Long = 0L
     private val frameDropAnalyzer = FrameDropAnalyzer()
-    private val videoFreezeWatchdog = VideoFreezeWatchdog()
+    private val videoFreezeWatchdog = VideoFreezeWatchdog.forDevice(
+        isTvOrStationarySurface = useStationarySurfacePolicy
+    )
     private val renderedFrameCallbackCount = AtomicLong(0L)
     @Volatile private var isVideoSurfaceBackgrounded: Boolean = false
 
@@ -429,8 +485,15 @@ class CinePlayerManager(context: Context) {
     private var autoSwFallbackAttempted: Boolean = false
     private var autoHwFallbackAttempted: Boolean = false
 
-    // Native FFmpeg 10-bit HEVC/H.264/VP9/AV1 + DTS/AC3/TrueHD availability check (safe on Robolectric JVM)
-    val isFfmpegExtensionAvailable: Boolean = runCatching { FfmpegLibrary.isAvailable() }.getOrDefault(false)
+    // Native FFmpeg video decoding is disabled on Android TVs (where SurfaceView BufferQueue
+    // conflicts `cur=1 req=2` crash FfmpegVideoRenderer and 32-bit TV CPUs cannot decode HD in SW),
+    // while FfmpegAudioRenderer remains active everywhere for DTS/AC-3/E-AC-3/TrueHD/FLAC audio.
+    val isFfmpegExtensionAvailable: Boolean =
+        MultiCodecAbrPolicy.shouldRegisterFfmpegVideoRenderer(
+            isTelevisionDevice = isTelevisionDevice,
+            useStationarySurfacePolicy = useStationarySurfacePolicy
+        ) &&
+            runCatching { FfmpegLibrary.isAvailable() }.getOrDefault(false)
 
     private val smartMediaCodecSelector = SmartMediaCodecSelector(
         modeProvider = { effectiveDecoderMode },
@@ -438,13 +501,201 @@ class CinePlayerManager(context: Context) {
         preferExternalFfmpegVideoProvider = {
             isFfmpegExtensionAvailable && effectiveDecoderMode == VideoDecoderMode.SOFTWARE
         },
-        hasFfmpegFallbackProvider = { isFfmpegExtensionAvailable }
+        hasFfmpegFallbackProvider = { isFfmpegExtensionAvailable },
+        preferHevcForDolbyVisionProvider = {
+            hdrToneMappingMode == HdrToneMappingMode.DV_FIX_ONLY ||
+                hdrToneMappingMode == HdrToneMappingMode.FORCE_SDR ||
+                (hdrToneMappingMode == HdrToneMappingMode.AUTO &&
+                    (!displayHdrProfile.supportsDolbyVision || !displayHdrProfile.hasDolbyVisionHardwareDecoder))
+        }
     )
+
+    // HDR-to-SDR & Dolby Vision Profile 5 (IPTPQc2) tone-mapping engine + weak-GPU step-down guard
+    private var surfaceUsageRecoveryAttempted: Boolean = false
+    private val weakGpuToneMapGuard = WeakGpuToneMapGuard()
+    @Volatile private var hdrToneMappingMode: HdrToneMappingMode = HdrToneMappingMode.AUTO
+    @Volatile private var detectedDynamicRange: VideoDynamicRange = VideoDynamicRange.SDR
+    @Volatile private var detectedHdrSource: String = "Track SDR"
+    @Volatile private var detectedRawColorDebug: String = ""
+    @Volatile private var activeHdrPipeline: HdrToneMappingPipeline = HdrToneMappingPipeline.PASSTHROUGH
+    @Volatile private var isVideoSinkCreatedOnRenderer: Boolean = false
+    @Volatile private var hwCodecToneMapIgnoredByDevice: Boolean = false
+    @Volatile private var lastVideoInputFormat: Format? = null
+    @Volatile private var lastDecoderOutputColorTransfer: Int = Format.NO_VALUE
+    @Volatile private var lastDecoderOutputColorStandard: Int = Format.NO_VALUE
+    @Volatile private var lastDecoderOutputColorRange: Int = Format.NO_VALUE
+    @Volatile private var activeMediaTitle: String = ""
+    private var videoEffectsAttachedToPlayer: Boolean = false
+    private var hasTriggeredVideoSinkResetForMedia: Boolean = false
+    private var lastToastedHdrPipeline: HdrToneMappingPipeline? = null
+    private var hasAdaptiveSdrAlternativeInTracks: Boolean = false
+
+    private val liveHdrGlEffect: HdrToneMapGlEffect by lazy {
+        HdrToneMapGlEffect(
+            initialPipeline = HdrToneMappingPipeline.PASSTHROUGH,
+            onShaderError = {
+                mainHandler.post {
+                    val ev = weakGpuToneMapGuard.recordGlFailure()
+                    liveHdrGlEffect.setPipeline(HdrToneMappingPipeline.PASSTHROUGH)
+                    activeHdrPipeline = HdrToneMappingPipeline.FALLBACK_BYPASSED
+                    publishHdrToneMappingState()
+                    ev?.let { onHdrToneMappingNotice?.invoke(it.reasonMessage) }
+                }
+            }
+        )
+    }
 
     // NextRenderersFactory injects native FFmpeg software video (10-bit HEVC Main10, AV1, H.264, VP9)
     // and audio (DTS, AC-3, E-AC-3, TrueHD, FLAC) renderers right behind platform HW MediaCodec.
     // Audio & embedded subtitle sync are handled upstream at the SampleStream layer via AudioSyncMediaSource.
     private val renderersFactory = object : NextRenderersFactory(context) {
+        override fun buildVideoRenderers(
+            context: Context,
+            extensionRendererMode: Int,
+            mediaCodecSelector: MediaCodecSelector,
+            enableDecoderFallback: Boolean,
+            eventHandler: Handler,
+            eventListener: VideoRendererEventListener,
+            allowedVideoJoiningTimeMs: Long,
+            out: ArrayList<Renderer>
+        ) {
+            super.buildVideoRenderers(
+                context,
+                extensionRendererMode,
+                mediaCodecSelector,
+                enableDecoderFallback,
+                eventHandler,
+                eventListener,
+                allowedVideoJoiningTimeMs,
+                out
+            )
+            // On Android TV, remove NextLib's FfmpegVideoRenderer from the video renderer list so
+            // hardware MediaCodecVideoRenderer (OMX.amlogic / MediaTek / Realtek) ALWAYS runs first
+            // and FfmpegVideoRenderer can never hijack a SurfaceView with `connect: already connected (cur=1 req=2)`.
+            // FfmpegAudioRenderer is still built by NextRenderersFactory.buildAudioRenderers for DTS/AC-3/TrueHD!
+            if (!MultiCodecAbrPolicy.shouldRegisterFfmpegVideoRenderer(
+                    isTelevisionDevice = isTelevisionDevice,
+                    useStationarySurfacePolicy = useStationarySurfacePolicy
+                )
+            ) {
+                out.removeAll { it !is MediaCodecVideoRenderer }
+            }
+            // Replace platform MediaCodecVideoRenderer at index 0 across ALL Android API levels (24+)
+            // with an HDR-aware subclass that:
+            // 1. Configures PlaybackVideoGraphWrapper with isInputSdrToneMapped = true so Media3
+            //    always uses universal GLES2 samplerExternalOES (never crashing on missing
+            //    GL_EXT_YUV_target and never corrupting DV P5 IPTPQc2 or double-tone-mapping).
+            // 2. Configures MediaFormat for deterministic DV P5 Full-Range BT.709 or Android 12+ HW SDR.
+            // 3. Verifies actual MediaCodec output color standard/transfer so if an SoC ignores
+            //    KEY_COLOR_TRANSFER_REQUEST, CineStream auto-falls back to our GPU shader.
+            if (out.isNotEmpty() && out[0] is MediaCodecVideoRenderer) {
+                val hdrAwareBuilder = MediaCodecVideoRenderer.Builder(context)
+                    .setCodecAdapterFactory(codecAdapterFactory)
+                    .setMediaCodecSelector(mediaCodecSelector)
+                    .setAllowedJoiningTimeMs(allowedVideoJoiningTimeMs)
+                    .setEnableDecoderFallback(enableDecoderFallback)
+                    .setEventHandler(eventHandler)
+                    .setEventListener(eventListener)
+                    .setMaxDroppedFramesToNotify(MAX_DROPPED_VIDEO_FRAME_COUNT_TO_NOTIFY)
+                val hdrAwareRenderer = object : MediaCodecVideoRenderer(hdrAwareBuilder) {
+                    override fun createPlaybackVideoGraphWrapper(
+                        context: Context,
+                        videoFrameReleaseControl: VideoFrameReleaseControl
+                    ): PlaybackVideoGraphWrapper {
+                        isVideoSinkCreatedOnRenderer = true
+                        return super.createPlaybackVideoGraphWrapper(context, videoFrameReleaseControl).apply {
+                            setIsInputSdrToneMapped(true)
+                            setRequestOpenGlToneMapping(false)
+                        }
+                    }
+
+                    override fun getMediaFormat(
+                        format: Format,
+                        codecMimeType: String,
+                        codecMaxValues: CodecMaxValues,
+                        codecOperatingRate: Float,
+                        deviceNeedsNoPostProcessWorkaround: Boolean,
+                        tunnelingAudioSessionId: Int
+                    ): MediaFormat {
+                        val mediaFormat = super.getMediaFormat(
+                            format,
+                            codecMimeType,
+                            codecMaxValues,
+                            codecOperatingRate,
+                            deviceNeedsNoPostProcessWorkaround,
+                            tunnelingAudioSessionId
+                        )
+                        val detected = HdrFormatClassifier.classifyDetailed(
+                            format = format,
+                            mediaHint = buildCurrentMediaHint()
+                        ).range
+                        val resolved = HdrToneMappingPolicy.resolvePipeline(
+                            mode = hdrToneMappingMode,
+                            streamRange = detected,
+                            display = displayHdrProfile,
+                            gpuTier = weakGpuToneMapGuard.currentTier,
+                            isFfmpegSoftwareForced = effectiveDecoderMode == VideoDecoderMode.SOFTWARE,
+                            hardwareCodecToneMapFailed = hwCodecToneMapIgnoredByDevice
+                        )
+                        if (resolved.isDolbyVisionP5Shader) {
+                            mediaFormat.setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
+                            mediaFormat.setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_FULL)
+                        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                            resolved == HdrToneMappingPipeline.MEDIACODEC_HW_TONEMAP
+                        ) {
+                            mediaFormat.setInteger(
+                                MediaFormat.KEY_COLOR_TRANSFER_REQUEST,
+                                MediaFormat.COLOR_TRANSFER_SDR_VIDEO
+                            )
+                        }
+                        return mediaFormat
+                    }
+
+                    override fun onOutputFormatChanged(format: Format, mediaFormat: MediaFormat?) {
+                        super.onOutputFormatChanged(format, mediaFormat)
+                        if (mediaFormat == null) return
+                        val outTransfer = if (mediaFormat.containsKey(MediaFormat.KEY_COLOR_TRANSFER)) {
+                            runCatching { mediaFormat.getInteger(MediaFormat.KEY_COLOR_TRANSFER) }.getOrDefault(Format.NO_VALUE)
+                        } else {
+                            Format.NO_VALUE
+                        }
+                        val outStandard = if (mediaFormat.containsKey(MediaFormat.KEY_COLOR_STANDARD)) {
+                            runCatching { mediaFormat.getInteger(MediaFormat.KEY_COLOR_STANDARD) }.getOrDefault(Format.NO_VALUE)
+                        } else {
+                            Format.NO_VALUE
+                        }
+                        val outRange = if (mediaFormat.containsKey(MediaFormat.KEY_COLOR_RANGE)) {
+                            runCatching { mediaFormat.getInteger(MediaFormat.KEY_COLOR_RANGE) }.getOrDefault(Format.NO_VALUE)
+                        } else {
+                            Format.NO_VALUE
+                        }
+                        lastDecoderOutputColorTransfer = outTransfer
+                        lastDecoderOutputColorStandard = outStandard
+                        lastDecoderOutputColorRange = outRange
+                        if (outStandard != Format.NO_VALUE) {
+                            liveHdrGlEffect.setYcbcrMatrixFromColorStandard(outStandard)
+                        }
+
+                        val outputIsStillHdr = outTransfer == MediaFormat.COLOR_TRANSFER_ST2084 ||
+                            outTransfer == MediaFormat.COLOR_TRANSFER_HLG
+                        val codecIgnoredHwToneMap = activeHdrPipeline == HdrToneMappingPipeline.MEDIACODEC_HW_TONEMAP &&
+                            outputIsStillHdr
+                        if (codecIgnoredHwToneMap && !hwCodecToneMapIgnoredByDevice) {
+                            hwCodecToneMapIgnoredByDevice = true
+                            mainHandler.post {
+                                evaluateAndApplyHdrToneMapping(tracks = currentTracks, allowVideoSinkReset = true)
+                            }
+                        } else if (outputIsStillHdr && detectedDynamicRange == VideoDynamicRange.SDR) {
+                            mainHandler.post {
+                                evaluateAndApplyHdrToneMapping(tracks = currentTracks, allowVideoSinkReset = true)
+                            }
+                        }
+                    }
+                }
+                out[0] = hdrAwareRenderer
+            }
+        }
+
         override fun buildAudioSink(
             context: Context,
             enableFloatOutput: Boolean,
@@ -489,7 +740,11 @@ class CinePlayerManager(context: Context) {
             videoChangeFrameRateStrategy = C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_ONLY_IF_SEAMLESS
         }
 
-    private val _state = MutableStateFlow(PlayerPlaybackState())
+    private val _state = MutableStateFlow(
+        PlayerPlaybackState(
+            hdrToneMappingState = HdrToneMappingState(displayProfile = displayHdrProfile)
+        )
+    )
     val state: StateFlow<PlayerPlaybackState> = _state.asStateFlow()
 
     private val _progressState = MutableStateFlow(PlaybackProgressState())
@@ -529,6 +784,7 @@ class CinePlayerManager(context: Context) {
     var onSmartVpnFatalNetworkError: ((reason: String) -> Boolean)? = null
     var onExternalAudioLoadFailed: ((failedAudio: ExternalAudioTrack, reason: String) -> Unit)? = null
     var onVideoFreezeRecovery: ((action: VideoFreezeRecoveryAction, message: String) -> Unit)? = null
+    var onHdrToneMappingNotice: ((message: String) -> Unit)? = null
 
     private val videoFrameMetadataListener = VideoFrameMetadataListener { presentationTimeUs, _, _, _ ->
         renderedFrameCallbackCount.incrementAndGet()
@@ -663,9 +919,66 @@ class CinePlayerManager(context: Context) {
                     selectAudioTrack(match)
                 }
             }
+
+            evaluateAndApplyHdrToneMapping(tracks = tracks, allowVideoSinkReset = true)
         }
 
         override fun onPlayerError(error: PlaybackException) {
+            // 0A. If an active OpenGL HDR-to-SDR shader threw VideoFrameProcessingException / EGL error,
+            // disable GPU shaders immediately and resume cleanly without a black screen.
+            if (activeHdrPipeline.usesGpuShader && isVideoFrameProcessingError(error)) {
+                val stepEvent = weakGpuToneMapGuard.recordGlFailure()
+                val targetUrl = candidateUrls.getOrNull(activeMirrorIndex) ?: activeMediaUri
+                val resumeMs = player.currentPosition.takeIf { it > 0L } ?: lastRequestedStartPosMs
+                applyVideoEffectsForPipeline(HdrToneMappingPipeline.FALLBACK_BYPASSED)
+                activeHdrPipeline = HdrToneMappingPipeline.FALLBACK_BYPASSED
+                publishHdrToneMappingState()
+                stepEvent?.let { onHdrToneMappingNotice?.invoke(it.reasonMessage) }
+                if (!targetUrl.isNullOrBlank()) {
+                    prepareResolvedUrl(
+                        targetUrl = targetUrl,
+                        format = activeMediaFormat,
+                        externalSubtitles = lastLoadedSubtitles,
+                        externalAudios = lastLoadedExternalAudios,
+                        startPositionMs = resumeMs,
+                        autoPlay = lastAutoPlay,
+                        autoSelectSubtitleId = lastAutoSelectSubtitleId,
+                        autoSelectAudioId = lastAutoSelectAudioId,
+                        resetSessionCounters = false,
+                        forceResetRenderer = true
+                    )
+                    return
+                }
+            }
+
+            // 0B. Android 9 / Amlogic OMX native_setSurface Gralloc usage mismatch:
+            // Never blocklist the HW decoder or switch to TextureView; cleanly stop MediaCodec and
+            // re-prepare on the stationary SurfaceView at the exact playback millisecond.
+            if (DecoderFallbackHelper.isSurfaceUsageError(error) && !surfaceUsageRecoveryAttempted) {
+                surfaceUsageRecoveryAttempted = true
+                val targetUrl = candidateUrls.getOrNull(activeMirrorIndex) ?: activeMediaUri
+                val resumeMs = player.currentPosition.takeIf { it > 0L } ?: lastRequestedStartPosMs
+                _state.update { it.copy(forceTextureView = false) }
+                if (!targetUrl.isNullOrBlank()) {
+                    player.stop()
+                    player.clearMediaItems()
+                    allocator.trim()
+                    prepareResolvedUrl(
+                        targetUrl = targetUrl,
+                        format = activeMediaFormat,
+                        externalSubtitles = lastLoadedSubtitles,
+                        externalAudios = lastLoadedExternalAudios,
+                        startPositionMs = resumeMs,
+                        autoPlay = lastAutoPlay,
+                        autoSelectSubtitleId = lastAutoSelectSubtitleId,
+                        autoSelectAudioId = lastAutoSelectAudioId,
+                        resetSessionCounters = false,
+                        forceResetRenderer = false
+                    )
+                    return
+                }
+            }
+
             val isDecErr = DecoderFallbackHelper.isDecoderError(error)
             val failedCodec = if (isDecErr) DecoderFallbackHelper.extractFailedDecoderName(error) else null
 
@@ -963,6 +1276,15 @@ class CinePlayerManager(context: Context) {
             }
         }
 
+        override fun onVideoInputFormatChanged(
+            eventTime: AnalyticsListener.EventTime,
+            format: Format,
+            decoderReuseEvaluation: DecoderReuseEvaluation?
+        ) {
+            lastVideoInputFormat = format
+            evaluateAndApplyHdrToneMapping(tracks = currentTracks, allowVideoSinkReset = true)
+        }
+
         override fun onDroppedVideoFrames(
             eventTime: AnalyticsListener.EventTime,
             droppedFrames: Int,
@@ -990,7 +1312,8 @@ class CinePlayerManager(context: Context) {
         mirrors: List<String> = emptyList(),
         headers: Map<String, String> = emptyMap(),
         externalAudios: List<ExternalAudioTrack> = emptyList(),
-        autoSelectAudioId: String? = null
+        autoSelectAudioId: String? = null,
+        mediaTitle: String = ""
     ) {
         candidateUrls = CdnMirrorResolver.buildCandidateUrls(
             primaryUrl = mediaUri,
@@ -999,6 +1322,7 @@ class CinePlayerManager(context: Context) {
         activeMirrorIndex = 0
         cdnFailoverCount = 0
         activeHeaders = headers
+        activeMediaTitle = mediaTitle
         lastLoadedSubtitles = externalSubtitles
         lastAutoSelectSubtitleId = autoSelectSubtitleId
         lastLoadedExternalAudios = externalAudios
@@ -1015,14 +1339,63 @@ class CinePlayerManager(context: Context) {
         triedFallbackVideoTrackIds.clear()
         autoSwFallbackAttempted = false
         autoHwFallbackAttempted = false
+        surfaceUsageRecoveryAttempted = false
         effectiveDecoderMode = preferredDecoderMode
         activeVideoDecoderName = ""
         lastKnownHwVideoDecoderName = ""
         renderedFrameCallbackCount.set(0L)
         attachVideoFrameMetadataListenerIfNeeded()
         videoFreezeWatchdog.resetForNewMedia(SystemClock.elapsedRealtime())
-        _state.update { it.copy(videoFreezeRecoveryCount = 0, forceTextureView = false) }
-        resetAutoSyncForMedia(initialUrl = candidateUrls.firstOrNull() ?: mediaUri, headers = headers, startPosMs = startPositionMs)
+        weakGpuToneMapGuard.reset()
+        lastVideoInputFormat = null
+        lastDecoderOutputColorTransfer = Format.NO_VALUE
+        lastDecoderOutputColorStandard = Format.NO_VALUE
+        lastDecoderOutputColorRange = Format.NO_VALUE
+        hwCodecToneMapIgnoredByDevice = false
+        hasTriggeredVideoSinkResetForMedia = false
+        hasAdaptiveSdrAlternativeInTracks = false
+        lastToastedHdrPipeline = null
+        liveHdrGlEffect.resetYcbcrMatrix()
+
+        // Pre-prepare HDR/DV detection from URL/title & manual mode so player.setVideoEffects()
+        // is attached BEFORE player.prepare() -> MediaCodecVideoRenderer.onEnabled() creates
+        // PlaybackVideoGraphWrapper on frame 0 with zero extra reloads!
+        val initialUrl = candidateUrls.firstOrNull() ?: mediaUri
+        val preHintRange = HdrFormatClassifier.classifyFromMediaHint(buildCurrentMediaHint(initialUrl, mediaTitle))
+        detectedDynamicRange = preHintRange
+        detectedHdrSource = if (preHintRange.isHdr) "Title/URL ${preHintRange.shortLabel}" else "Track SDR"
+        detectedRawColorDebug = ""
+        val preResolved = HdrToneMappingPolicy.resolvePipeline(
+            mode = hdrToneMappingMode,
+            streamRange = preHintRange,
+            display = displayHdrProfile,
+            gpuTier = weakGpuToneMapGuard.currentTier,
+            hasAdaptiveSdrAlternative = false,
+            isFfmpegSoftwareForced = effectiveDecoderMode == VideoDecoderMode.SOFTWARE,
+            hardwareCodecToneMapFailed = false
+        )
+        activeHdrPipeline = preResolved
+        // When transitioning from an HDR/DV movie to an SDR movie, clear stale OpenGL videoEffects
+        // after stopping the previous stream so PlaybackVideoGraphWrapper (EGL cur=1) doesn't stay
+        // attached unnecessarily on SDR streams (avoids Mali-450 Davey! frame drops & surface conflicts).
+        if (!preResolved.usesGpuShader && videoEffectsAttachedToPlayer) {
+            runCatching {
+                player.stop()
+                player.clearMediaItems()
+                player.setVideoEffects(emptyList())
+                videoEffectsAttachedToPlayer = false
+                isVideoSinkCreatedOnRenderer = false
+            }
+        }
+        applyVideoEffectsForPipeline(preResolved)
+        _state.update {
+            it.copy(
+                videoFreezeRecoveryCount = 0,
+                forceTextureView = false,
+                hdrToneMappingState = currentHdrToneMappingState()
+            )
+        }
+        resetAutoSyncForMedia(initialUrl = initialUrl, headers = headers, startPosMs = startPositionMs)
         player.trackSelectionParameters = player.trackSelectionParameters
             .buildUpon()
             .clearOverridesOfType(C.TRACK_TYPE_VIDEO)
@@ -1032,7 +1405,6 @@ class CinePlayerManager(context: Context) {
         // Apply per-URL CDN headers (or clear stale headers from previous session)
         httpDataSourceFactory.setDefaultRequestProperties(headers)
 
-        val initialUrl = candidateUrls.firstOrNull() ?: mediaUri
         prepareResolvedUrl(
             targetUrl = initialUrl,
             format = format,
@@ -1092,6 +1464,229 @@ class CinePlayerManager(context: Context) {
     }
 
     /**
+     * Updates the user's preferred [HdrToneMappingMode] (`Auto`, `Force SDR`, `DV Fix`, `Off`)
+     * and immediately applies the matching live GPU shader or hardware codec tone-mapping pipeline.
+     */
+    fun setHdrToneMappingMode(mode: HdrToneMappingMode, reloadActiveStream: Boolean = true) {
+        val changed = hdrToneMappingMode != mode
+        hdrToneMappingMode = mode
+        if (changed) {
+            weakGpuToneMapGuard.reset()
+            lastToastedHdrPipeline = null
+            hwCodecToneMapIgnoredByDevice = false
+            hasTriggeredVideoSinkResetForMedia = false
+        }
+        evaluateAndApplyHdrToneMapping(
+            tracks = currentTracks,
+            allowVideoSinkReset = reloadActiveStream
+        )
+    }
+
+    private fun buildCurrentMediaHint(
+        url: String? = candidateUrls.getOrNull(activeMirrorIndex) ?: activeMediaUri,
+        title: String = activeMediaTitle
+    ): String {
+        val decodedUrl = runCatching { Uri.decode(url.orEmpty()) }.getOrDefault(url.orEmpty())
+        return listOf(title, decodedUrl).filter { it.isNotBlank() }.joinToString(" ")
+    }
+
+    private fun currentHdrToneMappingState(): HdrToneMappingState = HdrToneMappingState(
+        mode = hdrToneMappingMode,
+        detectedDynamicRange = detectedDynamicRange,
+        displayProfile = displayHdrProfile,
+        activePipeline = activeHdrPipeline,
+        gpuQualityTier = weakGpuToneMapGuard.currentTier,
+        detectionSource = detectedHdrSource,
+        rawColorDebug = detectedRawColorDebug,
+        isVideoSinkActive = isVideoSinkCreatedOnRenderer
+    )
+
+    private fun publishHdrToneMappingState() {
+        val snap = currentHdrToneMappingState()
+        _state.update { it.copy(hdrToneMappingState = snap) }
+    }
+
+    private fun isVideoFrameProcessingError(error: PlaybackException): Boolean {
+        var cur: Throwable? = error
+        var depth = 0
+        while (cur != null && depth < 8) {
+            if (cur is VideoFrameProcessingException) return true
+            val name = cur.javaClass.simpleName
+            val msg = cur.message.orEmpty()
+            if (name.contains("GlException", ignoreCase = true) ||
+                msg.contains("GlException", ignoreCase = true) ||
+                msg.contains("EGL", ignoreCase = true)
+            ) {
+                return true
+            }
+            cur = cur.cause
+            depth++
+        }
+        return false
+    }
+
+    private fun applyVideoEffectsForPipeline(pipeline: HdrToneMappingPipeline) {
+        // Always update the live atomic shader uniform immediately (< 16 ms next-frame switch!)
+        liveHdrGlEffect.setPipeline(pipeline)
+        if (pipeline.usesGpuShader && !videoEffectsAttachedToPlayer) {
+            runCatching {
+                player.setVideoEffects(listOf<Effect>(liveHdrGlEffect))
+                videoEffectsAttachedToPlayer = true
+            }
+        }
+    }
+
+    private fun evaluateAndApplyHdrToneMapping(
+        tracks: Tracks,
+        allowVideoSinkReset: Boolean
+    ) {
+        // Inspect container track formats FIRST so video/dolby-vision, dvhe.05, ColorInfo, and
+        // HEVC hvcC initializationData are never lost when MediaCodec swaps output to plain video/hevc!
+        var selectedContainerFormat: Format? = null
+        var firstVideoContainerFormat: Format? = null
+        var sdrAlternativeGroup: Tracks.Group? = null
+        var sdrAlternativeIndices: List<Int> = emptyList()
+        var sdrAlternativeIsH264 = false
+        var hasVideoGroups = false
+
+        for (group in tracks.groups) {
+            if (group.type != C.TRACK_TYPE_VIDEO) continue
+            hasVideoGroups = true
+            val groupSdrIndices = mutableListOf<Int>()
+            var groupHasH264Sdr = false
+            for (i in 0 until group.length) {
+                val fmt = group.getTrackFormat(i)
+                if (firstVideoContainerFormat == null) {
+                    firstVideoContainerFormat = fmt
+                }
+                if (group.isTrackSelected(i) && selectedContainerFormat == null) {
+                    selectedContainerFormat = fmt
+                }
+                if (group.isTrackSupported(i) && HdrFormatClassifier.isSdrFormat(fmt)) {
+                    groupSdrIndices.add(i)
+                    if (fmt.sampleMimeType.equals(MimeTypes.VIDEO_H264, ignoreCase = true)) {
+                        groupHasH264Sdr = true
+                    }
+                }
+            }
+            if (groupSdrIndices.isNotEmpty() &&
+                (sdrAlternativeGroup == null || (groupHasH264Sdr && !sdrAlternativeIsH264))
+            ) {
+                sdrAlternativeGroup = group
+                sdrAlternativeIndices = groupSdrIndices
+                sdrAlternativeIsH264 = groupHasH264Sdr
+            }
+        }
+
+        val containerFmt = selectedContainerFormat ?: firstVideoContainerFormat
+        val decoderFmt = lastVideoInputFormat ?: player.videoFormat
+        val detection = HdrFormatClassifier.classifyDetailed(
+            format = containerFmt,
+            fallbackFormat = decoderFmt,
+            decoderOutputColorTransfer = lastDecoderOutputColorTransfer,
+            decoderOutputColorStandard = lastDecoderOutputColorStandard,
+            decoderOutputColorRange = lastDecoderOutputColorRange,
+            mediaHint = buildCurrentMediaHint()
+        )
+        detectedDynamicRange = detection.range
+        detectedHdrSource = detection.source
+        detectedRawColorDebug = detection.rawColorDebug
+
+        val hasManualVideoOverride = player.trackSelectionParameters.overrides.values.any {
+            it.type == C.TRACK_TYPE_VIDEO
+        }
+        hasAdaptiveSdrAlternativeInTracks = hasVideoGroups &&
+            detectedDynamicRange.isHdr &&
+            sdrAlternativeGroup != null &&
+            sdrAlternativeIndices.isNotEmpty() &&
+            !hasManualVideoOverride
+
+        val prevPipeline = activeHdrPipeline
+        val resolved = HdrToneMappingPolicy.resolvePipeline(
+            mode = hdrToneMappingMode,
+            streamRange = detectedDynamicRange,
+            display = displayHdrProfile,
+            gpuTier = weakGpuToneMapGuard.currentTier,
+            hasAdaptiveSdrAlternative = hasAdaptiveSdrAlternativeInTracks,
+            isFfmpegSoftwareForced = effectiveDecoderMode == VideoDecoderMode.SOFTWARE,
+            hardwareCodecToneMapFailed = hwCodecToneMapIgnoredByDevice
+        )
+        activeHdrPipeline = resolved
+
+        // Tier 1: Auto-select the full SDR adaptive ladder on multi-variant HLS/DASH streams for
+        // non-HDR screens (preserves 360p -> 480p -> 720p -> 1080p ABR while excluding 4K DV/HDR).
+        if (resolved == HdrToneMappingPipeline.ADAPTIVE_SDR_TRACK &&
+            sdrAlternativeGroup != null &&
+            sdrAlternativeIndices.isNotEmpty()
+        ) {
+            player.trackSelectionParameters = player.trackSelectionParameters
+                .buildUpon()
+                .clearOverridesOfType(C.TRACK_TYPE_VIDEO)
+                .addOverride(TrackSelectionOverride(sdrAlternativeGroup.mediaTrackGroup, sdrAlternativeIndices))
+                .build()
+        }
+
+        val hwCodecToneMapToggled = prevPipeline.usesHardwareCodecToneMap != resolved.usesHardwareCodecToneMap
+
+        // Update live GL shader uniform & ensure setVideoEffects is registered on player
+        applyVideoEffectsForPipeline(resolved)
+        publishHdrToneMappingState()
+
+        // Show concise non-sticky activation toast once per distinct active pipeline
+        if (resolved != lastToastedHdrPipeline) {
+            val toast = HdrToneMappingPolicy.buildActivationToast(detectedDynamicRange, resolved)
+            if (toast != null) {
+                lastToastedHdrPipeline = resolved
+                onHdrToneMappingNotice?.invoke(toast)
+            }
+        }
+
+        // CRITICAL Media3 lifecycle fix: MediaCodecVideoRenderer.onEnabled() only creates its
+        // PlaybackVideoGraphWrapper (videoSink) if videoEffects != null BEFORE onEnabled() runs
+        // (after onReset()). If a GPU shader is now required and videoSink hasn't been created yet
+        // on this ExoPlayer instance, run ONE clean stop -> clearMediaItems -> setVideoEffects ->
+        // prepare cycle at the exact current millisecond so OpenGL tone-mapping is 100% active!
+        val needsOneShotVideoSinkAttach = resolved.usesGpuShader &&
+            !isVideoSinkCreatedOnRenderer &&
+            !hasTriggeredVideoSinkResetForMedia
+        val needsReloadForHwCodec = hwCodecToneMapToggled && !resolved.usesGpuShader
+
+        if (allowVideoSinkReset && (needsOneShotVideoSinkAttach || needsReloadForHwCodec)) {
+            val targetUrl = candidateUrls.getOrNull(activeMirrorIndex) ?: activeMediaUri
+            if (!targetUrl.isNullOrBlank() && hasLoadedMedia()) {
+                if (needsOneShotVideoSinkAttach) {
+                    hasTriggeredVideoSinkResetForMedia = true
+                }
+                val resumeMs = player.currentPosition.takeIf { it > 0L } ?: lastRequestedStartPosMs
+                val wasPlaying = player.playWhenReady || _state.value.isPlaying
+                // Keep the current Surface attached (no clearVideoSurface race!) while forcing
+                // MediaCodecVideoRenderer.onReset() so onEnabled() creates videoSink cleanly.
+                player.stop()
+                player.clearMediaItems()
+                if (resolved.usesGpuShader) {
+                    liveHdrGlEffect.setPipeline(resolved)
+                    runCatching {
+                        player.setVideoEffects(listOf<Effect>(liveHdrGlEffect))
+                        videoEffectsAttachedToPlayer = true
+                    }
+                }
+                prepareResolvedUrl(
+                    targetUrl = targetUrl,
+                    format = activeMediaFormat,
+                    externalSubtitles = lastLoadedSubtitles,
+                    externalAudios = lastLoadedExternalAudios,
+                    startPositionMs = resumeMs,
+                    autoPlay = wasPlaying,
+                    autoSelectSubtitleId = lastAutoSelectSubtitleId,
+                    autoSelectAudioId = lastAutoSelectAudioId,
+                    resetSessionCounters = false,
+                    forceResetRenderer = false
+                )
+            }
+        }
+    }
+
+    /**
      * Marks whether the video surface is intentionally detached because the activity stopped
      * in Background Audio mode so [VideoFreezeWatchdog] never false-triggers while screen is off.
      */
@@ -1110,16 +1705,66 @@ class CinePlayerManager(context: Context) {
         videoFreezeWatchdog.markSeekOrTransition(SystemClock.elapsedRealtime(), graceMs = 2_500L)
     }
 
+    /**
+     * Safely switches between zero-copy `SurfaceView` and GPU-matrix `TextureView` for Zoom &
+     * Resize on Android TV and API <= 29 devices (eliminating `MediaCodec.native_setSurface`
+     * `cannot change usage from 0x402933 to 0x402b00` crashes).
+     * Stops and detaches MediaCodec FIRST before invoking [onSurfaceBackendCommit] so Compose
+     * swaps the view while ExoPlayer is idle, then re-prepares at the exact playback millisecond.
+     */
+    fun switchVideoSurfaceBackendSafely(onSurfaceBackendCommit: () -> Unit) {
+        cancelPendingSurfaceRecovery()
+        val nowElapsed = SystemClock.elapsedRealtime()
+        frameDropAnalyzer.markSeekOrTransition(nowElapsed)
+        videoFreezeWatchdog.markSeekOrTransition(nowElapsed, graceMs = 10_000L)
+
+        val targetUrl = candidateUrls.getOrNull(activeMirrorIndex) ?: activeMediaUri
+        if (!hasLoadedMedia() || targetUrl.isNullOrBlank()) {
+            onSurfaceBackendCommit()
+            return
+        }
+
+        val resumeMs = player.currentPosition.takeIf { it > 0L } ?: lastRequestedStartPosMs
+        val wasPlaying = player.playWhenReady || _state.value.isPlaying || lastAutoPlay
+
+        player.playWhenReady = false
+        player.clearVideoSurface()
+        player.stop()
+        player.clearMediaItems()
+        allocator.trim()
+        onSurfaceBackendCommit()
+
+        val runnable = Runnable {
+            pendingSurfaceRecoveryAction = null
+            prepareResolvedUrl(
+                targetUrl = targetUrl,
+                format = activeMediaFormat,
+                externalSubtitles = lastLoadedSubtitles,
+                externalAudios = lastLoadedExternalAudios,
+                startPositionMs = resumeMs,
+                autoPlay = wasPlaying,
+                autoSelectSubtitleId = lastAutoSelectSubtitleId,
+                autoSelectAudioId = lastAutoSelectAudioId,
+                resetSessionCounters = false,
+                forceResetRenderer = false
+            )
+        }
+        pendingSurfaceRecoveryAction = runnable
+        mainHandler.postDelayed(runnable, 180L)
+    }
+
     private fun cancelPendingSurfaceRecovery() {
         pendingSurfaceRecoveryAction?.let { mainHandler.removeCallbacks(it) }
         pendingSurfaceRecoveryAction = null
     }
 
     /**
-     * Detaches the deadlocked video surface, bumps [PlayerPlaybackState.surfaceResetToken] (and
-     * optionally forces GPU-composed TextureView to bypass Android TV SurfaceView HWC overlays),
-     * and waits 140 ms for Compose to bind the fresh PlayerView surface BEFORE MediaCodec
-     * configures or seeks — eliminating null-surface / PlaceholderSurface recovery freezes.
+     * Safely resets the video renderer/surface during freeze recovery:
+     * - Under [useStationarySurfacePolicy] (Android TV & API <= 29 OMX), NEVER destroys/recreates
+     *   `PlayerView` or swaps `SurfaceView` -> `TextureView` (eliminates `0x402933 -> 0x402b00`
+     *   `native_setSurface` crashes and BufferQueue generation churn). Instead cleanly stops
+     *   `MediaCodec` and reuses the stationary `SurfaceView`.
+     * - On modern phones (API 30+), always stops `MediaCodec` BEFORE any surface backend swap.
      */
     private fun schedulePostSurfaceReset(
         forceTextureView: Boolean,
@@ -1127,16 +1772,40 @@ class CinePlayerManager(context: Context) {
         onSurfaceReady: () -> Unit
     ) {
         cancelPendingSurfaceRecovery()
-        player.clearVideoSurface()
-        if (stopPlayerFirst) {
+        val effectiveForceTexture = forceTextureView && !useStationarySurfacePolicy
+        val shouldStopFirst = stopPlayerFirst || effectiveForceTexture
+
+        if (useStationarySurfacePolicy) {
+            if (shouldStopFirst) {
+                player.stop()
+                player.clearMediaItems()
+                allocator.trim()
+            }
+            _state.update {
+                it.copy(
+                    forceTextureView = false,
+                    ffmpegAvailable = isFfmpegExtensionAvailable
+                )
+            }
+            val runnable = Runnable {
+                pendingSurfaceRecoveryAction = null
+                onSurfaceReady()
+            }
+            pendingSurfaceRecoveryAction = runnable
+            mainHandler.post(runnable)
+            return
+        }
+
+        if (shouldStopFirst) {
             player.stop()
             player.clearMediaItems()
             allocator.trim()
         }
+        player.clearVideoSurface()
         _state.update {
             it.copy(
                 surfaceResetToken = it.surfaceResetToken + 1,
-                forceTextureView = it.forceTextureView || forceTextureView,
+                forceTextureView = it.forceTextureView || effectiveForceTexture,
                 ffmpegAvailable = isFfmpegExtensionAvailable
             )
         }
@@ -1240,25 +1909,35 @@ class CinePlayerManager(context: Context) {
         val snapshot = videoFreezeWatchdog.snapshot(nowElapsed)
         _state.update { it.copy(videoFreezeRecoveryCount = snapshot.totalRecoveries) }
 
-        when (action) {
+        // On Android TV & API <= 29 stationary-surface devices, automatic freeze recovery must NEVER
+        // call destructive player.stop() / disconnectFromSurface / abandonAudioFocus(); downgrade to
+        // a non-destructive in-buffer keyframe resync if a destructive action ever arrives.
+        val effectiveAction = if (useStationarySurfacePolicy &&
+            action != VideoFreezeRecoveryAction.NONE &&
+            action != VideoFreezeRecoveryAction.SOFT_SURFACE_RESYNC
+        ) {
+            VideoFreezeRecoveryAction.SOFT_SURFACE_RESYNC
+        } else {
+            action
+        }
+
+        when (effectiveAction) {
             VideoFreezeRecoveryAction.NONE -> Unit
 
             VideoFreezeRecoveryAction.SOFT_SURFACE_RESYNC -> {
-                // Tier 1: Detach/re-attach surface, wait for fresh surface binding, then jump cleanly
-                // to the NEXT IDR keyframe (+500ms / NEXT_SYNC) instead of snapping backwards into the same bad GOP.
+                // Tier 1: Non-destructive in-buffer keyframe nudge (+500ms / NEXT_SYNC) on the
+                // existing stationary surface — zero surface detach or BufferQueue churn!
                 val resumeMs = VideoFreezeWatchdog.computeRecoveryResumePositionMs(
                     currentPositionMs = currentPos,
                     durationMs = durationMs,
                     isLiveStream = isLive,
                     forwardNudgeMs = 500L
                 )
-                schedulePostSurfaceReset(forceTextureView = false, stopPlayerFirst = false) {
-                    player.setSeekParameters(SeekParameters.NEXT_SYNC)
-                    player.seekTo(resumeMs)
-                    player.setSeekParameters(SeekParameters.CLOSEST_SYNC)
-                    if (wasPlaying) {
-                        player.playWhenReady = true
-                    }
+                player.setSeekParameters(SeekParameters.NEXT_SYNC)
+                player.seekTo(resumeMs)
+                player.setSeekParameters(SeekParameters.CLOSEST_SYNC)
+                if (wasPlaying) {
+                    player.playWhenReady = true
                 }
                 onVideoFreezeRecovery?.invoke(action, "Video frozen — resyncing frame…")
             }
@@ -1639,16 +2318,18 @@ class CinePlayerManager(context: Context) {
         }
 
         if (forceResetRenderer) {
-            // Detach surface BEFORE stopping so GPU MediaCodec or FFmpeg CPU ANativeWindow
-            // releases its BufferQueue lock cleanly (prevents MediaCodec.configure() conflicts),
-            // then stop/clear media items and trim 64 KB Java-heap segments immediately.
-            player.clearVideoSurface()
+            // Stop and release MediaCodec / FFmpeg cleanly and trim 64 KB heap segments.
+            // Under stationary SurfaceView policy (TV / API <= 29), keep the healthy SurfaceView
+            // attached without bumping surfaceResetToken so OMX never sees live BufferQueue churn.
+            if (!useStationarySurfacePolicy) {
+                player.clearVideoSurface()
+            }
             player.stop()
             player.clearMediaItems()
             allocator.trim()
             _state.update {
                 it.copy(
-                    surfaceResetToken = it.surfaceResetToken + 1,
+                    surfaceResetToken = if (useStationarySurfacePolicy) it.surfaceResetToken else it.surfaceResetToken + 1,
                     ffmpegAvailable = isFfmpegExtensionAvailable
                 )
             }
@@ -1836,8 +2517,11 @@ class CinePlayerManager(context: Context) {
         val bufferAheadMs = (buffered - pos).coerceAtLeast(0L)
         parallelPrefetchManager.setLowBufferMode(bufferAheadMs < 8_000L)
         val nowElapsed = SystemClock.elapsedRealtime()
-        val isSwDec = DecoderFallbackHelper.isSoftwareCodecName(activeVideoDecoderName) ||
+        val isSwDec = if (activeVideoDecoderName.isNotBlank()) {
+            DecoderFallbackHelper.isSoftwareCodecName(activeVideoDecoderName)
+        } else {
             effectiveDecoderMode == VideoDecoderMode.SOFTWARE
+        }
         val fdSnap = frameDropAnalyzer.snapshot(nowElapsed, isSoftwareDecoder = isSwDec)
         parallelPrefetchManager.setCpuThrottleMode(fdSnap.shouldThrottlePrefetch)
 
@@ -1969,6 +2653,19 @@ class CinePlayerManager(context: Context) {
         val fdSnap = frameDropAnalyzer.snapshot(nowElapsed, isSoftwareDecoder = isSwDec)
         val freezeSnap = videoFreezeWatchdog.snapshot(nowElapsed)
         parallelPrefetchManager.setCpuThrottleMode(fdSnap.shouldThrottlePrefetch)
+
+        // Smart Weak-GPU fallback: step down FULL -> FAST -> DISABLED if sustained steady frame drops occur
+        val gpuStepDown = weakGpuToneMapGuard.evaluateFrameDrops(
+            snapshot = fdSnap,
+            isPlayingSteady = player.isPlaying && player.playbackState == Player.STATE_READY,
+            isGpuShaderActive = activeHdrPipeline.usesGpuShader
+        )
+        if (gpuStepDown != null) {
+            evaluateAndApplyHdrToneMapping(tracks = currentTracks, allowVideoSinkReset = false)
+            onHdrToneMappingNotice?.invoke(gpuStepDown.reasonMessage)
+        }
+
+        val hdrSnap = currentHdrToneMappingState()
         _networkStats.value = PlayerNetworkStats(
             streamHost = PlayerStatsFormatter.extractHostLabel(activeMediaUri, activeMediaIsLocal),
             streamFormatLabel = activeMediaFormat.label,
@@ -2024,6 +2721,8 @@ class CinePlayerManager(context: Context) {
             autoSyncSummary = if (autoSyncEnabled) _autoSyncState.value.headline else "Off",
             avClockSkewMs = if (autoSyncEnabled) _autoSyncState.value.liveAvClockSkewMs else 0L,
             audioOutputRouteLabel = _autoSyncState.value.audioOutputRoute.label,
+            hdrDynamicRangeLabel = hdrSnap.detectedDynamicRange.shortLabel,
+            hdrToneMappingSummary = hdrSnap.statsSummary(),
             networkActivityHistoryKBps = networkHistory.toList(),
             bufferHealthHistorySec = bufferHistory.toList()
         )
@@ -2046,6 +2745,7 @@ class CinePlayerManager(context: Context) {
         externalAudioPrefetchManager.resetSession()
         player.playWhenReady = false
         detachVideoFrameMetadataListenerIfNeeded()
+        applyVideoEffectsForPipeline(HdrToneMappingPipeline.PASSTHROUGH)
         player.clearVideoSurface()
         player.stop()
         player.clearMediaItems()

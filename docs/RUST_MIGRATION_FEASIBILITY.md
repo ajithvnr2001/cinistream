@@ -1,6 +1,6 @@
 # CineStream — Rust Migration Feasibility Audit (`erkamyaman/rust-anything`)
 
-> **Version Audited**: CineStream **v1.51** (`versionCode = 51`, 91 Kotlin files, 49,018 LOC, 1,121 functions, 14.04 MB APK)
+> **Version Audited**: CineStream **v1.51** (`versionCode = 51`, 91 Kotlin files, 48,927 LOC, 1,121 functions, 14.04 MB APK)
 > **Tool Audited**: [`erkamyaman/rust-anything`](https://github.com/erkamyaman/rust-anything) (cloned & inspected directly: `src/android.rs`, `src/lang/kotlin.rs`, `skills/rust-anything/languages/kotlin.md`, `skills/rust-anything/whole-app.md`, `docs/whole-apps.md`, `docs/STATUS.md`)
 
 ---
@@ -9,7 +9,7 @@
 
 | Question | Verdict | Summary |
 | :--- | :---: | :--- |
-| **Can the entire CineStream Android app be migrated to pure Rust?** | **NO** | **92.0%** of CineStream (`45,075 / 49,018 LOC`) is directly bound to Android/AndroidX frameworks (Jetpack Compose UI, Media3 `ExoPlayer` / `MediaCodec` / `SurfaceView`, Room SQLite, DataStore, Android Keystore, `VpnService`, Play Services Cronet). `rust-anything` itself explicitly states: *"UI, lifecycle and SDK-only classes stay in Kotlin."* |
+| **Can the entire CineStream Android app be migrated to pure Rust?** | **NO** | **92.0%** of CineStream (`~45.0k / 48,927 LOC`) is directly bound to Android/AndroidX frameworks (Jetpack Compose UI, Media3 `ExoPlayer` / `MediaCodec` / `SurfaceView`, Room SQLite, DataStore, Android Keystore, `VpnService`, Play Services Cronet). `rust-anything` itself explicitly states: *"UI, lifecycle and SDK-only classes stay in Kotlin."* |
 | **Can `rust-anything` incrementally port selected pure-Kotlin functions to Rust `.so` via JNI?** | **YES — selectively, with major caveats** | `rust-anything` has a tested `build --profile android` JNI pipeline (`arm64-v8a`, `armeabi-v7a`, `x86_64` with 16 KB ELF alignment), **but** out-of-the-box only **2 trivial formatting functions** in CineStream match its strict Kotlin bridge rules without refactoring, and its generated Java runtime requires **API 26+** (`MIN_API = 26`) whereas CineStream targets **`minSdk = 24`** (Android 7.0+ TV boxes). |
 | **Can it be built right now in this cloud container?** | **NO (missing toolchain)** | This build container has **no `rustc`, no `cargo`, no `clang`/`gcc`, and no Android NDK** (`ANDROID_SDK_ROOT/ndk` absent). Building Rust JNI libraries requires a local/CI machine with Rust, Android NDK r28+, `kotlinc`, and target triples (`aarch64-linux-android`, `armv7-linux-androideabi`). |
 | **Should CineStream migrate parts to Rust for speed?** | **NOT RECOMMENDED** | Every actual CPU/network hotspot in CineStream is **already native C/C++/Go**: FFmpeg (`libavcodec.so` / `libswscale.so` / `libswresample.so`), WireGuard NordLynx (`libwg-go.so`), and Cronet HTTP/3 (Google Play Services C++ BoringSSL/QUIC). Porting small Kotlin parsers adds JNI overhead + 0.5–3 MB per ABI to our tight 14.04 MB APK for negligible real-world gain. |
@@ -39,9 +39,9 @@ Direct inspection of `erkamyaman/rust-anything` reveals two distinct modes:
 
 ---
 
-## 2. Empirical Audit of CineStream's 91 Kotlin Files (49,018 LOC)
+## 2. Empirical Audit of CineStream's 91 Kotlin Files (48,927 LOC)
 
-Scanning all **91 Kotlin source files (49,018 LOC, 1,121 `fun` declarations)** against Android framework imports and `rust-anything`'s `src/lang/kotlin.rs` rules:
+Scanning all **91 Kotlin source files (48,927 LOC, 1,121 `fun` declarations)** against Android framework imports and `rust-anything`'s `src/lang/kotlin.rs` rules:
 
 | Category | Files | LOC | Share | Can Move to Rust? |
 | :--- | :---: | :---: | :---: | :--- |
@@ -66,7 +66,7 @@ Running `rust-anything`'s exact `src/lang/kotlin.rs` export filter across all **
 | `XmltvEpgParser.kt` & `M3uPlaylistParser.kt` | 352 | Streaming XMLTV `.xml.gz` & `#EXTM3U` parsers | **Blocked** (streaming `InputStream` + domain models) | Yes | Small — background IO thread; gzip already uses native `zlib` via Android `GZIPInputStream` |
 | `SecondarySubtitleEngine.kt` & `SubtitleHelper.kt` | 547 | `.srt`/`.vtt` cue parser & timestamp shifter | Partial (after `@JvmStatic` + JSON flattening) | Yes | Negligible — parses < 200 KB text once per movie (< 3 ms in ART) |
 | `QrCodeMatrixGenerator.kt` | 363 | Reed-Solomon QR matrix generator | Partial (returns flattened `IntArray`) | Yes | None — runs once when opening Web Remote dialog (< 2 ms) |
-| `VideoFreezeWatchdog.kt` & `FrameDropAnalyzer.kt` | 790 | 750 ms watchdog state machine | **Blocked** (stateful class + custom enums) | Pointless | **Negative** — 1–2 calls/sec; JNI boundary cost exceeds the 50 nanoseconds of arithmetic |
+| `VideoFreezeWatchdog.kt` & `FrameDropAnalyzer.kt` | 788 | 500 ms watchdog & drop-rate state machines | **Blocked** (stateful class + custom enums) | Pointless | **Negative** — 2 calls/sec; JNI boundary cost exceeds the 50 nanoseconds of arithmetic |
 | `OfflineDownloadManager.kt` & `ParallelPrefetchEngine.kt` | 5,052 | 8× HLS & 4× `206` downloader / prefetch | **Blocked** (coroutines, OkHttp/Cronet, `Context`, Room) | Only by duplicating HTTP/TLS (`tokio`+`rustls`), losing Play Services Cronet HTTP/3 + Android `FastDnsResolver` + SOCKS5 | **Net regression** (+3–5 MB per ABI, loses Cronet QUIC & Android system certificates) |
 
 ---

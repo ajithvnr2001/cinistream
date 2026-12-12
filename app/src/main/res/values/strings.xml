@@ -171,4 +171,6 @@
     <string name="auto_sync_disabled_subtitle">Turned off · Manual audio &amp; subtitle sync controls remain active</string>
     <string name="auto_sync_turn_off">Turn Off</string>
     <string name="cd_dismiss_auto_sync_alert">Dismiss sync alert</string>
+    <string name="hdr_tone_mapping_title">HDR &amp; Color Fix</string>
+    <string name="hdr_tone_mapping_subtitle">Fixes Dolby Vision purple/green &amp; washed-out HDR10 on SDR screens</string>
 </resources>

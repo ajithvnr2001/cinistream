@@ -347,7 +347,7 @@ class MovieCollectionsTest {
 
     @Test
     fun version36MetadataIsSet() {
-        assertEquals(51, BuildConfig.VERSION_CODE)
-        assertEquals("1.51", BuildConfig.VERSION_NAME)
+        assertEquals(57, BuildConfig.VERSION_CODE)
+        assertEquals("1.57", BuildConfig.VERSION_NAME)
     }
 }

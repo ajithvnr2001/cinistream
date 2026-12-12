@@ -83,20 +83,25 @@ object VideoResizeEngine {
      * Auto-switches between zero-copy hardware [VideoSurfaceBackend.SURFACE_VIEW] and GPU-matrix
      * [VideoSurfaceBackend.TEXTURE_VIEW]:
      * - PiP always stays on [VideoSurfaceBackend.SURFACE_VIEW] at 100% Fit.
-     * - Software FFmpeg decoding always uses [VideoSurfaceBackend.TEXTURE_VIEW].
-     * - Any resize mode other than [AspectRatioMode.FIT] or any custom zoom > 1.01× uses
-     *   [VideoSurfaceBackend.TEXTURE_VIEW] so Android TV HWCs can never clamp video bounds.
+     * - Any resize mode other than [AspectRatioMode.FIT] or custom zoom > 1.01× ALWAYS uses
+     *   [VideoSurfaceBackend.TEXTURE_VIEW] for exact GPU Matrix transforms (immune to Android TV
+     *   HWC negative-coordinate clamping). On TV / API <= 29, [PlayerScreen] transitions cleanly
+     *   via stopped codec teardown so `native_setSurface` never collides.
+     * - Software FFmpeg decoding in default 100% Fit stays on [VideoSurfaceBackend.SURFACE_VIEW]
+     *   when [preferStationarySurfaceView] is true (avoiding unsolicited swaps during fallback),
+     *   and uses [VideoSurfaceBackend.TEXTURE_VIEW] on modern phones.
      */
     fun resolveSurfaceBackend(
         mode: AspectRatioMode,
         customZoomScale: Float = MIN_ZOOM_SCALE,
         isSoftwareDecoder: Boolean = false,
-        isInPipMode: Boolean = false
+        isInPipMode: Boolean = false,
+        preferStationarySurfaceView: Boolean = false
     ): VideoSurfaceBackend {
         if (isInPipMode) return VideoSurfaceBackend.SURFACE_VIEW
-        if (isSoftwareDecoder) return VideoSurfaceBackend.TEXTURE_VIEW
         if (mode != AspectRatioMode.FIT) return VideoSurfaceBackend.TEXTURE_VIEW
         if (customZoomScale > MIN_ZOOM_SCALE + ZOOM_ACTIVE_EPSILON) return VideoSurfaceBackend.TEXTURE_VIEW
+        if (isSoftwareDecoder && !preferStationarySurfaceView) return VideoSurfaceBackend.TEXTURE_VIEW
         return VideoSurfaceBackend.SURFACE_VIEW
     }
 

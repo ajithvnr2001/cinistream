@@ -61,6 +61,8 @@ data class PlayerNetworkStats(
     val autoSyncSummary: String = "",
     val avClockSkewMs: Long = 0L,
     val audioOutputRouteLabel: String = "",
+    val hdrDynamicRangeLabel: String = "SDR",
+    val hdrToneMappingSummary: String = "SDR · Native",
     val networkActivityHistoryKBps: List<Float> = emptyList(),
     val bufferHealthHistorySec: List<Float> = emptyList()
 )

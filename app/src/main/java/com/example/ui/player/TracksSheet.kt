@@ -92,6 +92,9 @@ import com.example.player.AudioDelayMath
 import com.example.player.AutoSyncSnapshot
 import com.example.player.DecoderFallbackHelper
 import com.example.player.ExternalAudioUrlInspector
+import com.example.player.HdrToneMappingMode
+import com.example.player.HdrToneMappingPipeline
+import com.example.player.HdrToneMappingState
 import com.example.player.NetworkTransportMode
 import com.example.player.OfflineDownloadManager
 import com.example.player.PlayerStatsFormatter
@@ -153,6 +156,8 @@ fun TracksSheet(
     effectiveDecoderMode: VideoDecoderMode = VideoDecoderMode.AUTO,
     activeVideoDecoderName: String = "",
     onSelectDecoderMode: (VideoDecoderMode) -> Unit = {},
+    hdrToneMappingState: HdrToneMappingState = HdrToneMappingState(),
+    onSelectHdrToneMappingMode: (HdrToneMappingMode) -> Unit = {},
     preferredTransportMode: NetworkTransportMode = NetworkTransportMode.AUTO,
     activeTransportLabel: String = "",
     onSelectTransportMode: (NetworkTransportMode) -> Unit = {},
@@ -1022,6 +1027,151 @@ fun TracksSheet(
                                             VideoDecoderMode.AUTO -> "HW→SW"
                                             VideoDecoderMode.HARDWARE -> "GPU/DSP"
                                             VideoDecoderMode.SOFTWARE -> "CPU Safe"
+                                        },
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // HDR & Dolby Vision Color Fix selector (Auto / Force SDR / DV Fix / Off)
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("hdr_tone_mapping_section"),
+                shape = RoundedCornerShape(14.dp),
+                color = ObsidianSurfaceHigh,
+                border = BorderStroke(
+                    width = 1.dp,
+                    color = if (hdrToneMappingState.isColorFixActive) {
+                        CinemaAmber.copy(alpha = 0.6f)
+                    } else {
+                        ObsidianOutline.copy(alpha = 0.6f)
+                    }
+                )
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.HighQuality,
+                            contentDescription = null,
+                            tint = if (hdrToneMappingState.isColorFixActive) CinemaAmber else StreamCyan,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.hdr_tone_mapping_title),
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                Surface(
+                                    shape = RoundedCornerShape(6.dp),
+                                    color = if (hdrToneMappingState.isColorFixActive) {
+                                        CinemaAmber.copy(alpha = 0.2f)
+                                    } else {
+                                        ObsidianSurface
+                                    },
+                                    border = BorderStroke(
+                                        1.dp,
+                                        if (hdrToneMappingState.isColorFixActive) CinemaAmber else ObsidianOutline
+                                    )
+                                ) {
+                                    Text(
+                                        text = hdrToneMappingState.detectedDynamicRange.shortLabel,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontFamily = JetBrainsMonoFamily,
+                                        color = if (hdrToneMappingState.isColorFixActive) CinemaAmber else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                    )
+                                }
+                            }
+                            val hdrStatusLine = buildString {
+                                append(hdrToneMappingState.displayProfile.summaryLabel())
+                                append(" · ")
+                                append(hdrToneMappingState.activePipeline.label)
+                                if (hdrToneMappingState.activePipeline.usesGpuShader && hdrToneMappingState.isVideoSinkActive) {
+                                    append(" (Active)")
+                                } else if (hdrToneMappingState.activePipeline == com.example.player.HdrToneMappingPipeline.FALLBACK_BYPASSED &&
+                                    effectiveDecoderMode == VideoDecoderMode.SOFTWARE
+                                ) {
+                                    append(" — Use Auto/HW decoder for GPU fix")
+                                }
+                                if (hdrToneMappingState.detectionSource.isNotBlank() &&
+                                    hdrToneMappingState.detectionSource != "Track SDR"
+                                ) {
+                                    append(" · ")
+                                    append(hdrToneMappingState.detectionSource)
+                                }
+                            }
+                            Text(
+                                text = hdrStatusLine,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.testTag("hdr_tone_mapping_status_text")
+                            )
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        HdrToneMappingMode.entries.forEach { mode ->
+                            val isSelected = hdrToneMappingState.mode == mode
+                            val accent = when (mode) {
+                                HdrToneMappingMode.AUTO -> SubtitleEmerald
+                                HdrToneMappingMode.FORCE_SDR -> CinemaAmber
+                                HdrToneMappingMode.DV_FIX_ONLY -> StreamCyan
+                                HdrToneMappingMode.OFF -> SignalRose
+                            }
+                            Surface(
+                                onClick = { onSelectHdrToneMappingMode(mode) },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .tvFocusHighlight(shape = RoundedCornerShape(10.dp), focusedScale = 1.03f)
+                                    .testTag("tracks_hdr_mode_${mode.name.lowercase()}"),
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (isSelected) accent.copy(alpha = 0.22f) else ObsidianSurface,
+                                border = BorderStroke(
+                                    width = 1.dp,
+                                    color = if (isSelected) accent else ObsidianOutline.copy(alpha = 0.65f)
+                                )
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 8.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally
+                                ) {
+                                    Text(
+                                        text = mode.shortLabel,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = if (isSelected) accent else MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 1
+                                    )
+                                    Text(
+                                        text = when (mode) {
+                                            HdrToneMappingMode.AUTO -> "Smart"
+                                            HdrToneMappingMode.FORCE_SDR -> "HDR→SDR"
+                                            HdrToneMappingMode.DV_FIX_ONLY -> "Purple Fix"
+                                            HdrToneMappingMode.OFF -> "Native"
                                         },
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,

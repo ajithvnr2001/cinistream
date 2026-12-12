@@ -60,6 +60,7 @@ import com.example.player.SmartVpnFailoverCoordinator
 import com.example.player.StreamingNetworkEngine
 import com.example.player.SubtitleHelper
 import com.example.player.SystemVpnMonitor
+import com.example.player.HdrToneMappingMode
 import com.example.player.VideoDecoderMode
 import com.example.data.DeviceSyncCodec
 import com.example.data.DeviceSyncSnapshot
@@ -453,6 +454,12 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
                 playerManager.syncNetworkStats()
             }
         }
+        playerManager.onHdrToneMappingNotice = { message ->
+            _uiState.update { it.copy(toastMessage = message) }
+            if (statsForNerdsEnabled.value) {
+                playerManager.syncNetworkStats()
+            }
+        }
         playerManager.onMediaEnded = {
             if (_sleepTimerState.value.mode == SleepTimerMode.END_OF_EPISODE) {
                 cancelSleepTimer(silent = true)
@@ -520,6 +527,10 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
         viewModelScope.launch {
             val savedDecoderMode = prefsRepo.videoDecoderMode.first()
             playerManager.setPreferredDecoderMode(savedDecoderMode, reloadActiveStream = false)
+        }
+        viewModelScope.launch {
+            val savedHdrMode = prefsRepo.hdrToneMappingMode.first()
+            playerManager.setHdrToneMappingMode(savedHdrMode, reloadActiveStream = false)
         }
         viewModelScope.launch {
             val savedTransportMode = prefsRepo.networkTransportMode.first()
@@ -1490,6 +1501,19 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
         }
         _uiState.update {
             it.copy(toastMessage = "Decoder set to ${mode.label}")
+        }
+        if (statsForNerdsEnabled.value) {
+            playerManager.syncNetworkStats()
+        }
+    }
+
+    fun setHdrToneMappingMode(mode: HdrToneMappingMode) {
+        playerManager.setHdrToneMappingMode(mode, reloadActiveStream = true)
+        viewModelScope.launch {
+            prefsRepo.updateHdrToneMappingMode(mode)
+        }
+        _uiState.update {
+            it.copy(toastMessage = "HDR & Color Fix: ${mode.label}")
         }
         if (statsForNerdsEnabled.value) {
             playerManager.syncNetworkStats()
@@ -2496,7 +2520,8 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
             mirrors = mirrors,
             headers = headers,
             externalAudios = initialExternalAudios,
-            autoSelectAudioId = autoSelectAudioId
+            autoSelectAudioId = autoSelectAudioId,
+            mediaTitle = title
         )
 
         historyRepo.recordPlayback(
@@ -2588,7 +2613,8 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
             autoSelectSubtitleId = newSub.id,
             mirrors = updatedSession.mirrors,
             headers = updatedSession.headers,
-            externalAudios = updatedSession.externalAudios
+            externalAudios = updatedSession.externalAudios,
+            mediaTitle = updatedSession.title
         )
 
         historyRepo.saveAttachedSubtitle(updatedSession.sourceUri, newSub)
@@ -2648,7 +2674,8 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
                 mirrors = updatedSession.mirrors,
                 headers = updatedSession.headers,
                 externalAudios = updatedAudios,
-                autoSelectAudioId = newAudio.id
+                autoSelectAudioId = newAudio.id,
+                mediaTitle = updatedSession.title
             )
         }
     }
@@ -2681,7 +2708,8 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
                 mirrors = updatedSession.mirrors,
                 headers = updatedSession.headers,
                 externalAudios = remaining,
-                autoSelectAudioId = null
+                autoSelectAudioId = null,
+                mediaTitle = updatedSession.title
             )
         }
     }
@@ -2731,7 +2759,8 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
                     autoSelectSubtitleId = updatedSession.externalSubtitles.lastOrNull()?.id,
                     mirrors = updatedSession.mirrors,
                     headers = updatedSession.headers,
-                    externalAudios = updatedSession.externalAudios
+                    externalAudios = updatedSession.externalAudios,
+                    mediaTitle = updatedSession.title
                 )
             }
             historyRepo.saveSyncOffsets(
@@ -2888,7 +2917,8 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
                 autoSelectSubtitleId = updated.externalSubtitles.lastOrNull()?.id,
                 mirrors = updated.mirrors,
                 headers = updated.headers,
-                externalAudios = updated.externalAudios
+                externalAudios = updated.externalAudios,
+                mediaTitle = updated.title
             )
         }
     }
@@ -3266,6 +3296,10 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
 
     fun notifyVideoSurfaceTransition() {
         playerManager.notifyVideoSurfaceTransition()
+    }
+
+    fun switchVideoSurfaceBackendSafely(onSurfaceBackendCommit: () -> Unit) {
+        playerManager.switchVideoSurfaceBackendSafely(onSurfaceBackendCommit)
     }
 
     // ==================== V1.24: A-B LOOP & CHAPTER MARKERS ====================

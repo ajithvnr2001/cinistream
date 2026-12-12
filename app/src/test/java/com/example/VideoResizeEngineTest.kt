@@ -550,7 +550,7 @@ class VideoResizeEngineTest {
         composeTestRule.onNodeWithText("1.33× zoom · removes letterbox bars").assertIsDisplayed()
 
         // Verify v1.46 build metadata
-        assertEquals(51, BuildConfig.VERSION_CODE)
-        assertEquals("1.51", BuildConfig.VERSION_NAME)
+        assertEquals(57, BuildConfig.VERSION_CODE)
+        assertEquals("1.57", BuildConfig.VERSION_NAME)
     }
 }

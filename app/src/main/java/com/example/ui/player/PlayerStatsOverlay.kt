@@ -454,6 +454,22 @@ internal fun PlayerStatsCard(
                 }
             }
 
+            val hdrColor = when {
+                stats.hdrToneMappingSummary.contains("GPU", ignoreCase = true) ||
+                    stats.hdrToneMappingSummary.contains("HW SDR", ignoreCase = true) -> CinemaAmberBright
+                stats.hdrToneMappingSummary.contains("Bypassed", ignoreCase = true) -> SignalRose
+                stats.hdrDynamicRangeLabel != "SDR" -> CinemaAmber
+                else -> SubtitleEmerald
+            }
+            StatLine(
+                label = "Color / HDR",
+                value = stats.hdrToneMappingSummary.ifBlank { "SDR · Native" },
+                valueColor = hdrColor,
+                labelSize = labelFontSize,
+                valueSize = valueFontSize,
+                valueTestTag = "stats_hdr_color_value"
+            )
+
             if (stats.autoSyncSummary.isNotBlank() || stats.audioOutputRouteLabel.isNotBlank()) {
                 val syncDetail = buildString {
                     if (stats.autoSyncSummary.isNotBlank()) append(stats.autoSyncSummary)

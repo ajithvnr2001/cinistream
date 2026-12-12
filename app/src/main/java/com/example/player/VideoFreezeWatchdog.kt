@@ -82,7 +82,10 @@ class VideoFreezeWatchdog(
     private val recoveryCooldownMs: Long = DEFAULT_RECOVERY_COOLDOWN_MS,
     private val hardwareRetriesBeforeSw: Int = DEFAULT_HARDWARE_RETRIES_BEFORE_SW,
     private val maxAutoRecoveriesPerMedia: Int = DEFAULT_MAX_AUTO_RECOVERIES_PER_MEDIA,
-    private val stablePlaybackResetWindowMs: Long = STABLE_PLAYBACK_RESET_WINDOW_MS
+    private val stablePlaybackResetWindowMs: Long = STABLE_PLAYBACK_RESET_WINDOW_MS,
+    private val allowBufferedDeadlockRecovery: Boolean = true,
+    private val allowDestructiveAutoReset: Boolean = true,
+    private val treatAnyRenderedFrameAsAlive: Boolean = false
 ) {
     companion object {
         const val DEFAULT_FREEZE_THRESHOLD_MS = 3_000L
@@ -97,8 +100,40 @@ class VideoFreezeWatchdog(
         const val BUFFERED_DEADLOCK_MIN_BUFFER_MS = 5_000L
         const val BUFFERED_DEADLOCK_THRESHOLD_MS = 6_000L
         const val MIN_HEALTHY_BASE_FPS = 2.0f
+        const val TV_FREEZE_THRESHOLD_MS = 8_000L
+        const val TV_MIN_AUDIO_PROGRESS_MS = 6_000L
+        const val TV_START_OR_SEEK_GRACE_MS = 10_000L
+        const val TV_RECOVERY_COOLDOWN_MS = 15_000L
+        const val TV_MAX_AUTO_RECOVERIES_PER_MEDIA = 1
         private const val FPS_WINDOW_MS = 3_000L
         private const val MAX_EXPECTED_CONTINUOUS_JUMP_MS = 4_500L
+
+        /**
+         * Creates a device-appropriate watchdog profile:
+         * - On Android TV & API <= 29 OMX devices (`isTvOrStationarySurface == true`, e.g. Amlogic
+         *   `OMX.amlogic.avc.decoder.awesome`), disables `STATE_BUFFERING` deadlock kills and
+         *   forbids automatic destructive `player.stop()` / `disconnectFromSurface` restarts so
+         *   healthy streams never enter an ~8-second audio-focus + OMX recreation loop.
+         * - On modern Android 11+ phones/tablets, keeps full 3-tier recovery enabled.
+         */
+        fun forDevice(isTvOrStationarySurface: Boolean): VideoFreezeWatchdog {
+            return if (isTvOrStationarySurface) {
+                VideoFreezeWatchdog(
+                    freezeThresholdMs = TV_FREEZE_THRESHOLD_MS,
+                    minAudioProgressMs = TV_MIN_AUDIO_PROGRESS_MS,
+                    stallWarningMs = 3_000L,
+                    startOrSeekGraceMs = TV_START_OR_SEEK_GRACE_MS,
+                    recoveryCooldownMs = TV_RECOVERY_COOLDOWN_MS,
+                    hardwareRetriesBeforeSw = 1,
+                    maxAutoRecoveriesPerMedia = TV_MAX_AUTO_RECOVERIES_PER_MEDIA,
+                    allowBufferedDeadlockRecovery = false,
+                    allowDestructiveAutoReset = false,
+                    treatAnyRenderedFrameAsAlive = true
+                )
+            } else {
+                VideoFreezeWatchdog()
+            }
+        }
 
         /**
          * Computes a safe forward-nudged resume timestamp for video freeze recovery so the decoder
@@ -333,11 +368,17 @@ class VideoFreezeWatchdog(
             val rollingFps = computeRenderedFpsLocked(nowElapsedMs)
             val minHealthyFps = (MIN_HEALTHY_BASE_FPS * playbackSpeed.coerceIn(0.25f, 2.0f))
                 .coerceAtLeast(1.0f)
-            val isDropChoked = droppedDelta >= 6L && effectiveFrames * 4L <= droppedDelta
-            val isHealthyFrameProgress = effectiveFrames > 0L && !isDropChoked && (
-                effectiveFrames >= 2L ||
-                    (rollingFps >= minHealthyFps && droppedDelta < 4L)
-                )
+            val isDropChoked = !treatAnyRenderedFrameAsAlive &&
+                droppedDelta >= 6L &&
+                effectiveFrames * 4L <= droppedDelta
+            val isHealthyFrameProgress = if (treatAnyRenderedFrameAsAlive) {
+                effectiveFrames > 0L
+            } else {
+                effectiveFrames > 0L && !isDropChoked && (
+                    effectiveFrames >= 2L ||
+                        (rollingFps >= minHealthyFps && droppedDelta < 4L)
+                    )
+            }
 
             if (isHealthyFrameProgress) {
                 lastHealthyFrameElapsedMs = nowElapsedMs
@@ -368,7 +409,8 @@ class VideoFreezeWatchdog(
             // If ExoPlayer is stuck in STATE_BUFFERING with playWhenReady=true and >= 5s of data
             // ALREADY buffered in RAM (proving network is NOT starved), yet 0 healthy video frames
             // render for >= 6s, MediaCodecVideoRenderer is deadlocked waiting for a first/next frame.
-            if (!isPlaybackReady &&
+            if (allowBufferedDeadlockRecovery &&
+                !isPlaybackReady &&
                 isBuffering &&
                 playWhenReady &&
                 hasActiveVideoTrack &&
@@ -518,6 +560,10 @@ class VideoFreezeWatchdog(
         }
 
         val action = when {
+            !allowDestructiveAutoReset -> {
+                hardwareRecoveryAttempts++
+                VideoFreezeRecoveryAction.SOFT_SURFACE_RESYNC
+            }
             isSoftwareDecoder -> VideoFreezeRecoveryAction.SOFTWARE_HARD_RESET
             hardwareRecoveryAttempts == 0 -> {
                 hardwareRecoveryAttempts++

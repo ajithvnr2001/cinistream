@@ -191,8 +191,8 @@ class HlsSubtitleTranscodingTest {
 
     @Test
     fun appVersionConfig_matchesV35Release() {
-        assertEquals(51, BuildConfig.VERSION_CODE)
-        assertEquals("1.51", BuildConfig.VERSION_NAME)
+        assertEquals(57, BuildConfig.VERSION_CODE)
+        assertEquals("1.57", BuildConfig.VERSION_NAME)
     }
 
     private data class ExtractedSubResult(

@@ -1674,7 +1674,7 @@ class MobilePlayerDownloadTest {
         assertEquals("", OfflineDownloadManager.formatSpeed(0L))
         assertEquals("512 KB/s", OfflineDownloadManager.formatSpeed(512L * 1024L))
         assertEquals("12.5 MB/s", OfflineDownloadManager.formatSpeed((12.5 * 1024 * 1024).toLong()))
-        assertEquals(51, BuildConfig.VERSION_CODE)
-        assertEquals("1.51", BuildConfig.VERSION_NAME)
+        assertEquals(57, BuildConfig.VERSION_CODE)
+        assertEquals("1.57", BuildConfig.VERSION_NAME)
     }
 }

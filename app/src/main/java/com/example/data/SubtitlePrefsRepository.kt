@@ -16,6 +16,7 @@ import com.example.model.SubtitleHorizontalAlign
 import com.example.model.SubtitlePositionPreset
 import com.example.model.SubtitleTextSize
 import com.example.player.CredentialVault
+import com.example.player.HdrToneMappingMode
 import com.example.player.NetworkTransportMode
 import com.example.player.NordVpnCatalog
 import com.example.player.NordVpnCredentials
@@ -100,6 +101,7 @@ class SubtitlePrefsRepository(private val context: Context) {
         val EPG_URL = stringPreferencesKey("epg_url")
         val AUTO_PLAY_UP_NEXT_ENABLED = booleanPreferencesKey("auto_play_up_next_enabled")
         val AUTO_SYNC_ENABLED = booleanPreferencesKey("auto_sync_enabled")
+        val HDR_TONE_MAPPING_MODE = stringPreferencesKey("hdr_tone_mapping_mode")
     }
 
     val appearance: Flow<SubtitleAppearance> = context.cinePrefsDataStore.data.map { prefs ->
@@ -155,6 +157,12 @@ class SubtitlePrefsRepository(private val context: Context) {
         prefs[Keys.VIDEO_DECODER_MODE]
             ?.let { runCatching { VideoDecoderMode.valueOf(it) }.getOrNull() }
             ?: VideoDecoderMode.AUTO
+    }
+
+    val hdrToneMappingMode: Flow<HdrToneMappingMode> = context.cinePrefsDataStore.data.map { prefs ->
+        prefs[Keys.HDR_TONE_MAPPING_MODE]
+            ?.let { runCatching { HdrToneMappingMode.valueOf(it) }.getOrNull() }
+            ?: HdrToneMappingMode.AUTO
     }
 
     val networkTransportMode: Flow<NetworkTransportMode> = context.cinePrefsDataStore.data.map { prefs ->
@@ -518,5 +526,9 @@ class SubtitlePrefsRepository(private val context: Context) {
 
     suspend fun updateAutoSyncEnabled(enabled: Boolean) {
         context.cinePrefsDataStore.edit { it[Keys.AUTO_SYNC_ENABLED] = enabled }
+    }
+
+    suspend fun updateHdrToneMappingMode(mode: HdrToneMappingMode) {
+        context.cinePrefsDataStore.edit { it[Keys.HDR_TONE_MAPPING_MODE] = mode.name }
     }
 }

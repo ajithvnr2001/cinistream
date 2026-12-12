@@ -16,8 +16,8 @@ android {
     applicationId = "com.aistudio.cinestream.vqxkpm"
     minSdk = 24
     targetSdk = 36
-    versionCode = 51
-    versionName = "1.51"
+    versionCode = 57
+    versionName = "1.57"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
@@ -153,6 +153,7 @@ dependencies {
   implementation(libs.androidx.media3.datasource.okhttp)
   implementation(libs.androidx.media3.datasource.cronet)
   implementation(libs.androidx.media3.ui)
+  implementation(libs.androidx.media3.effect)
   implementation(libs.nextlib.media3ext)
   implementation(libs.play.services.cronet)
   implementation(libs.coil.compose)

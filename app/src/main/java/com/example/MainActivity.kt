@@ -26,19 +26,26 @@ import androidx.activity.viewModels
 import androidx.annotation.RequiresApi
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import androidx.compose.runtime.rememberCoroutineScope
+import com.example.player.LocalNetworkClient
 import com.example.player.PlayerPlaybackState
 import com.example.ui.home.HomeScreen
 import com.example.ui.player.CollectionDetailSheet
@@ -300,6 +307,7 @@ private fun CineStreamApp(
     var showWebRemoteDialog by remember { mutableStateOf(false) }
     var showDownloadsSheet by remember { mutableStateOf(false) }
     var showLocalNetworkSheet by remember { mutableStateOf(false) }
+    var initialNetworkServerType by remember { mutableStateOf<String?>(null) }
     val openPrivacySheet: () -> Unit = {
         viewModel.refreshSystemVpnStatus()
         showPrivacySheet = true
@@ -421,6 +429,9 @@ private fun CineStreamApp(
             val globalSearchResults by viewModel.globalSearchResults.collectAsStateWithLifecycle()
             val offlineDownloads by viewModel.offlineDownloads.collectAsStateWithLifecycle()
             val networkServers by viewModel.networkServers.collectAsStateWithLifecycle()
+            val s3ServersCount = remember(networkServers) {
+                networkServers.count { it.serverType.equals(LocalNetworkClient.TYPE_S3, ignoreCase = true) }
+            }
 
             HomeScreen(
                 uiState = uiState,
@@ -472,8 +483,19 @@ private fun CineStreamApp(
                 downloadsCount = offlineDownloads.size,
                 networkServersCount = networkServers.size,
                 onOpenWebRemote = { showWebRemoteDialog = true },
-                onOpenLocalNetwork = { showLocalNetworkSheet = true },
-                onOpenDownloads = { showDownloadsSheet = true }
+                onOpenLocalNetwork = {
+                    initialNetworkServerType = null
+                    showLocalNetworkSheet = true
+                },
+                onOpenDownloads = { showDownloadsSheet = true },
+                hasYouTubeApiKey = viewModel.hasYouTubeApiKey.collectAsStateWithLifecycle().value,
+                onSaveYouTubeApiKey = viewModel::saveYouTubeApiKey,
+                s3ServersCount = s3ServersCount,
+                onOpenS3Storage = {
+                    initialNetworkServerType = LocalNetworkClient.TYPE_S3
+                    viewModel.closeActiveNetworkServer()
+                    showLocalNetworkSheet = true
+                }
             )
         }
 
@@ -508,6 +530,7 @@ private fun CineStreamApp(
             val channelZapBanner by viewModel.channelZapBanner.collectAsStateWithLifecycle()
             val offlineDownloads by viewModel.offlineDownloads.collectAsStateWithLifecycle()
             val downloadSpeeds by viewModel.downloadSpeeds.collectAsStateWithLifecycle()
+            val youtubePlaybackState by viewModel.youtubePlaybackState.collectAsStateWithLifecycle()
 
             LaunchedEffect(isInPipMode, playbackState.isPlaying, playbackState.videoWidth, playbackState.videoHeight) {
                 if (isInPipMode) {
@@ -679,6 +702,15 @@ private fun CineStreamApp(
                 onToggleFavoriteM3uEntry = viewModel::toggleFavoriteM3uEntry,
                 channelZapBanner = channelZapBanner,
                 onZapChannel = viewModel::zapM3uChannel,
+                youtubePlaybackState = youtubePlaybackState,
+                youtubeProgressStateFlow = viewModel.youtubeProgressState,
+                onYouTubePlaybackUpdate = viewModel::onYouTubePlaybackUpdate,
+                onYouTubePlaybackEnded = viewModel::onYouTubePlaybackEnded,
+                onYouTubePlaybackError = viewModel::onYouTubePlaybackError,
+                onSelectSeriesSortOrder = viewModel::setSeriesSortOrder,
+                onRefreshYouTubePlaylist = viewModel::refreshYouTubePlaylistItem,
+                hasYouTubeApiKey = viewModel.hasYouTubeApiKey.collectAsStateWithLifecycle().value,
+                onSaveYouTubeApiKey = viewModel::saveYouTubeApiKey,
                 onToastShown = viewModel::consumeToast
             )
         }
@@ -720,15 +752,56 @@ private fun CineStreamApp(
                 selectedPlaylistId = jsonPlaylistState.selectedPlaylistId,
                 onSelectPlaylist = viewModel::selectJsonPlaylist,
                 onRemovePlaylist = viewModel::removeJsonPlaylist,
-                onAddPlaylistUrl = { url -> viewModel.loadJsonPlaylistFromUrl(url, openSheetOnSuccess = false) }
+                onAddPlaylistUrl = { url -> viewModel.loadJsonPlaylistFromUrl(url, openSheetOnSuccess = false) },
+                hasYouTubeApiKey = viewModel.hasYouTubeApiKey.collectAsStateWithLifecycle().value,
+                onSaveYouTubeApiKey = viewModel::saveYouTubeApiKey
             )
         } else {
             showHomeJsonSheet = false
         }
     }
 
+    val globalUiState by viewModel.uiState.collectAsStateWithLifecycle()
+    val pendingYtChoice = globalUiState.pendingYouTubeImportChoice
+    if (pendingYtChoice != null) {
+        AlertDialog(
+            onDismissRequest = viewModel::dismissPendingYouTubeImportChoice,
+            title = {
+                Text(
+                    if (pendingYtChoice.isYouTubeMusic) {
+                        "YouTube Music Link Detected"
+                    } else {
+                        "YouTube Playlist Link Detected"
+                    }
+                )
+            },
+            text = {
+                Text(
+                    "This link includes both a single item and a playlist. Would you like to play only this item or import the full playlist?"
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = { viewModel.resolvePendingYouTubeImportChoice(importAsPlaylist = true) },
+                    modifier = Modifier.testTag("yt_import_playlist_button")
+                ) {
+                    Text("Import Playlist")
+                }
+            },
+            dismissButton = {
+                OutlinedButton(
+                    onClick = { viewModel.resolvePendingYouTubeImportChoice(importAsPlaylist = false) },
+                    modifier = Modifier.testTag("yt_import_single_button")
+                ) {
+                    Text(if (pendingYtChoice.isYouTubeMusic) "Play Track Only" else "Play Video Only")
+                }
+            }
+        )
+    }
+
     val globalJsonState by viewModel.jsonPlaylistState.collectAsStateWithLifecycle()
     val globalEpisodeProgress by viewModel.episodeProgressMap.collectAsStateWithLifecycle()
+    val globalHasYouTubeApiKey by viewModel.hasYouTubeApiKey.collectAsStateWithLifecycle()
     val selectedSeries = globalJsonState.selectedSeriesForSheet
     if (selectedSeries != null) {
         SeriesDetailSheet(
@@ -736,7 +809,11 @@ private fun CineStreamApp(
             activeEpisodeId = globalJsonState.activeEpisodeId,
             episodeProgressMap = globalEpisodeProgress,
             onDismiss = viewModel::dismissSeriesSheet,
-            onSelectEpisode = viewModel::playSeriesEpisode
+            onSelectEpisode = viewModel::playSeriesEpisode,
+            onSelectSortOrder = { order -> viewModel.setSeriesSortOrder(selectedSeries.id, order) },
+            onRefreshYouTubePlaylist = { viewModel.refreshYouTubePlaylistItem(selectedSeries) },
+            hasYouTubeApiKey = globalHasYouTubeApiKey,
+            onSaveYouTubeApiKey = viewModel::saveYouTubeApiKey
         )
     }
 
@@ -828,7 +905,10 @@ private fun CineStreamApp(
             onOpenServer = viewModel::openNetworkServer,
             onBrowseItem = viewModel::browseNetworkFolder,
             onNavigateUp = viewModel::navigateNetworkFolderUp,
-            onDismiss = { showLocalNetworkSheet = false },
+            onDismiss = {
+                showLocalNetworkSheet = false
+                initialNetworkServerType = null
+            },
             onUpdateServer = { id, name, type, url, user, secret ->
                 viewModel.updateNetworkServer(id, name, type, url, user, secret)
             },
@@ -836,7 +916,44 @@ private fun CineStreamApp(
             onClearConnectionTest = viewModel::clearNetworkConnectionTest,
             onRefreshFolder = viewModel::refreshNetworkFolder,
             onCloseActiveServer = viewModel::closeActiveNetworkServer,
-            onDownloadItem = if (!isTvDevice) viewModel::downloadNetworkBrowserItem else null
+            onDownloadItem = if (!isTvDevice) viewModel::downloadNetworkBrowserItem else null,
+            initialServerType = initialNetworkServerType,
+            onAddS3Server = { name, url, accessKey, secretKey, region, bucketName, pathStyle ->
+                viewModel.addNetworkServer(
+                    name = name,
+                    serverType = LocalNetworkClient.TYPE_S3,
+                    baseUrl = url,
+                    username = accessKey,
+                    secret = secretKey,
+                    region = region,
+                    bucketName = bucketName,
+                    pathStyle = pathStyle
+                )
+            },
+            onUpdateS3Server = { id, name, url, accessKey, secretKey, region, bucketName, pathStyle ->
+                viewModel.updateNetworkServer(
+                    serverId = id,
+                    name = name,
+                    serverType = LocalNetworkClient.TYPE_S3,
+                    baseUrl = url,
+                    username = accessKey,
+                    secret = secretKey,
+                    region = region,
+                    bucketName = bucketName,
+                    pathStyle = pathStyle
+                )
+            },
+            onTestS3Connection = { url, accessKey, secretKey, region, bucketName, pathStyle ->
+                viewModel.testNetworkServerConnection(
+                    serverType = LocalNetworkClient.TYPE_S3,
+                    baseUrl = url,
+                    username = accessKey,
+                    secret = secretKey,
+                    region = region,
+                    bucketName = bucketName,
+                    pathStyle = pathStyle
+                )
+            }
         )
     }
 }

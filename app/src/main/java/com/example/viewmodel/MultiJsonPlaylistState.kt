@@ -188,18 +188,32 @@ object MultiJsonPlaylistReducer {
         updatedMap: Map<String, JsonPlaylistItem>
     ): JsonPlaylistUiState {
         if (updatedMap.isEmpty()) return state
+        fun mergePreservingHydration(existing: JsonPlaylistItem): JsonPlaylistItem {
+            val patch = updatedMap[existing.id] ?: return existing
+            return if (existing.isYouTubePlaylist && existing.seasons.isNotEmpty() && patch.seasons.isEmpty()) {
+                patch.copy(
+                    seasons = existing.seasons,
+                    sortOrder = existing.sortOrder,
+                    isRemotePlaylistLoading = existing.isRemotePlaylistLoading,
+                    remotePlaylistError = existing.remotePlaylistError,
+                    remotePlaylistNote = existing.remotePlaylistNote
+                )
+            } else {
+                patch
+            }
+        }
         if (state.playlists.isEmpty()) {
             return state.copy(
-                items = state.items.map { updatedMap[it.id] ?: it },
-                selectedSeriesForSheet = state.selectedSeriesForSheet?.let { updatedMap[it.id] ?: it },
-                selectedCollectionForSheet = state.selectedCollectionForSheet?.let { updatedMap[it.id] ?: it }
+                items = state.items.map(::mergePreservingHydration),
+                selectedSeriesForSheet = state.selectedSeriesForSheet?.let(::mergePreservingHydration),
+                selectedCollectionForSheet = state.selectedCollectionForSheet?.let(::mergePreservingHydration)
             )
         }
         val updatedPlaylists = state.playlists.map { pl ->
-            pl.copy(items = pl.items.map { existing -> updatedMap[existing.id] ?: existing })
+            pl.copy(items = pl.items.map(::mergePreservingHydration))
         }
-        val updatedSeriesSheet = state.selectedSeriesForSheet?.let { updatedMap[it.id] ?: it }
-        val updatedCollectionSheet = state.selectedCollectionForSheet?.let { updatedMap[it.id] ?: it }
+        val updatedSeriesSheet = state.selectedSeriesForSheet?.let(::mergePreservingHydration)
+        val updatedCollectionSheet = state.selectedCollectionForSheet?.let(::mergePreservingHydration)
         return projectSelection(
             base = state.copy(
                 selectedSeriesForSheet = updatedSeriesSheet,

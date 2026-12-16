@@ -16,7 +16,9 @@ import com.example.ui.theme.BadgeHls
 import com.example.ui.theme.BadgeM3u
 import com.example.ui.theme.BadgeMkv
 import com.example.ui.theme.BadgeMp4
+import com.example.ui.theme.SignalRose
 import com.example.ui.theme.SlateInkSecondary
+import com.example.ui.theme.StreamCyan
 import java.util.Locale
 
 fun StreamFormat.accentColor(): Color = when (this) {
@@ -25,6 +27,8 @@ fun StreamFormat.accentColor(): Color = when (this) {
     StreamFormat.HLS, StreamFormat.M3U8 -> BadgeHls
     StreamFormat.M3U -> BadgeM3u
     StreamFormat.DASH -> BadgeDash
+    StreamFormat.YOUTUBE -> SignalRose
+    StreamFormat.YOUTUBE_MUSIC -> StreamCyan
     StreamFormat.AUTO -> SlateInkSecondary
 }
 

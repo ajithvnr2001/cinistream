@@ -102,6 +102,7 @@ class SubtitlePrefsRepository(private val context: Context) {
         val AUTO_PLAY_UP_NEXT_ENABLED = booleanPreferencesKey("auto_play_up_next_enabled")
         val AUTO_SYNC_ENABLED = booleanPreferencesKey("auto_sync_enabled")
         val HDR_TONE_MAPPING_MODE = stringPreferencesKey("hdr_tone_mapping_mode")
+        val YOUTUBE_API_KEY_ENC = stringPreferencesKey("youtube_api_key_enc")
     }
 
     val appearance: Flow<SubtitleAppearance> = context.cinePrefsDataStore.data.map { prefs ->
@@ -530,5 +531,20 @@ class SubtitlePrefsRepository(private val context: Context) {
 
     suspend fun updateHdrToneMappingMode(mode: HdrToneMappingMode) {
         context.cinePrefsDataStore.edit { it[Keys.HDR_TONE_MAPPING_MODE] = mode.name }
+    }
+
+    val youtubeApiKey: Flow<String> = context.cinePrefsDataStore.data.map { prefs ->
+        CredentialVault.decrypt(prefs[Keys.YOUTUBE_API_KEY_ENC]).trim()
+    }
+
+    suspend fun updateYouTubeApiKey(rawKey: String) {
+        val clean = rawKey.trim()
+        context.cinePrefsDataStore.edit { prefs ->
+            if (clean.isBlank()) {
+                prefs.remove(Keys.YOUTUBE_API_KEY_ENC)
+            } else {
+                prefs[Keys.YOUTUBE_API_KEY_ENC] = CredentialVault.encrypt(clean)
+            }
+        }
     }
 }

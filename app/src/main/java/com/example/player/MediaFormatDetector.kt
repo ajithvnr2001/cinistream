@@ -8,6 +8,10 @@ import java.util.Locale
 object MediaFormatDetector {
 
     fun detectFormat(rawUri: String, displayName: String? = null): StreamFormat {
+        val parsedYouTube = YouTubeUrlParser.parse(rawUri)
+        if (parsedYouTube != null) {
+            return parsedYouTube.streamFormat
+        }
         val candidate = (displayName?.takeIf { it.isNotBlank() } ?: rawUri)
             .lowercase(Locale.ROOT)
         val pathOnly = runCatching { Uri.parse(candidate).path?.lowercase(Locale.ROOT) }
@@ -47,6 +51,15 @@ object MediaFormatDetector {
     fun inferTitle(rawUri: String, displayName: String? = null): String {
         if (!displayName.isNullOrBlank()) {
             return displayName.substringBeforeLast('.').ifBlank { displayName }
+        }
+        val parsedYouTube = YouTubeUrlParser.parse(rawUri)
+        if (parsedYouTube != null) {
+            return when {
+                parsedYouTube.isPlaylistOnly && parsedYouTube.isYouTubeMusic -> "YouTube Music Playlist"
+                parsedYouTube.isPlaylistOnly -> "YouTube Playlist"
+                parsedYouTube.isYouTubeMusic -> "YouTube Music Track (${parsedYouTube.videoId})"
+                else -> "YouTube Video (${parsedYouTube.videoId})"
+            }
         }
         val uri = runCatching { Uri.parse(rawUri) }.getOrNull()
         val lastSegment = uri?.lastPathSegment

@@ -107,6 +107,12 @@
 -keepclassmembers class * extends com.google.protobuf.** { *; }
 -keepclassmembers class * extends androidx.datastore.preferences.protobuf.GeneratedMessageLite { *; }
 
+# Keep WebView @JavascriptInterface bridge methods for YouTube IFrame Player playback events & auto-next
+-keepattributes *Annotation*
+-keepclassmembers class * {
+    @android.webkit.JavascriptInterface <methods>;
+}
+
 # OkHttp / Conscrypt optional platform suppressions
 -dontwarn okhttp3.**
 -dontwarn okio.**

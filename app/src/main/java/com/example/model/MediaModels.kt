@@ -8,7 +8,12 @@ enum class StreamFormat(val label: String, val badge: String) {
     MKV("Matroska MKV", "MKV"),
     MP4("MP4 Video", "MP4"),
     DASH("MPEG-DASH", "DASH"),
-    WEBM("WebM Video", "WEBM")
+    WEBM("WebM Video", "WEBM"),
+    YOUTUBE("YouTube", "YT"),
+    YOUTUBE_MUSIC("YouTube Music", "YTM");
+
+    val isYouTubeFormat: Boolean
+        get() = this == YOUTUBE || this == YOUTUBE_MUSIC
 }
 
 data class ExternalSubtitle(
@@ -85,9 +90,25 @@ data class SeriesEpisode(
     val imageUrl: String? = null,
     val subtitleUrl: String? = null,
     val subtitleLabel: String? = null,
-    val externalAudios: List<PlaylistAudioSpec> = emptyList()
+    val externalAudios: List<PlaylistAudioSpec> = emptyList(),
+    val youtubeVideoId: String? = null,
+    val publishedAtIso: String? = null,
+    val publishedAtEpochMs: Long? = null,
+    val channelOrArtist: String? = null,
+    val playlistPosition: Int? = null,
+    val isAvailable: Boolean = true,
+    val unavailableReason: String? = null,
+    val isYouTubeMusic: Boolean = false
 ) {
-    val codeLabel: String get() = "S${seasonNumber} E${episodeNumber}"
+    val isYouTube: Boolean
+        get() = !youtubeVideoId.isNullOrBlank() || format.isYouTubeFormat
+
+    val codeLabel: String
+        get() = if (isYouTube && playlistPosition != null) {
+            "#${playlistPosition + 1}"
+        } else {
+            "S${seasonNumber} E${episodeNumber}"
+        }
 }
 
 data class SeriesSeason(
@@ -137,10 +158,31 @@ data class JsonPlaylistItem(
     val headers: Map<String, String> = emptyMap(),
     val seasons: List<SeriesSeason> = emptyList(),
     val collectionMovies: List<CollectionMovie> = emptyList(),
-    val externalAudios: List<PlaylistAudioSpec> = emptyList()
+    val externalAudios: List<PlaylistAudioSpec> = emptyList(),
+    val youtubeVideoId: String? = null,
+    val youtubePlaylistId: String? = null,
+    val youtubeImportMode: YouTubeImportMode = YouTubeImportMode.AUTO,
+    val isYouTubeMusic: Boolean = false,
+    val channelOrArtist: String? = null,
+    val publishedAtIso: String? = null,
+    val publishedAtEpochMs: Long? = null,
+    val sortOrder: EpisodeSortOrder = EpisodeSortOrder.ORIGINAL,
+    val isRemotePlaylistLoading: Boolean = false,
+    val remotePlaylistError: String? = null,
+    val remotePlaylistNote: String? = null
 ) {
+    val isYouTube: Boolean
+        get() = format.isYouTubeFormat ||
+            !youtubeVideoId.isNullOrBlank() ||
+            !youtubePlaylistId.isNullOrBlank() ||
+            seasons.any { s -> s.episodes.any { it.isYouTube } }
+
+    val isYouTubePlaylist: Boolean
+        get() = !youtubePlaylistId.isNullOrBlank() &&
+            youtubeImportMode != YouTubeImportMode.VIDEO_ONLY
+
     val isSeries: Boolean
-        get() = contentType == MediaContentType.SERIES && seasons.isNotEmpty()
+        get() = contentType == MediaContentType.SERIES && (seasons.isNotEmpty() || isYouTubePlaylist)
 
     val isCollection: Boolean
         get() = contentType == MediaContentType.COLLECTION && collectionMovies.isNotEmpty()
@@ -153,6 +195,16 @@ data class JsonPlaylistItem(
 
     val seriesBadgeLabel: String?
         get() = when {
+            isYouTubePlaylist -> {
+                val prefix = if (isYouTubeMusic) "YT MUSIC" else "YT PLAYLIST"
+                val count = totalEpisodes
+                if (count > 0) "$prefix · $count" else prefix
+            }
+            isSeries && isYouTube -> {
+                val prefix = if (isYouTubeMusic) "YT MUSIC" else "YT SERIES"
+                val count = totalEpisodes
+                if (count > 0) "$prefix · $count" else "$prefix · ${seasons.size}S"
+            }
             isSeries -> "SERIES · ${seasons.size}S"
             isCollection -> {
                 val count = collectionMovies.size
@@ -161,9 +213,20 @@ data class JsonPlaylistItem(
             else -> null
         }
 
-    fun allEpisodesOrdered(): List<SeriesEpisode> =
-        seasons.sortedBy { it.seasonNumber }
+    fun allEpisodesOrdered(overrideSortOrder: EpisodeSortOrder = sortOrder): List<SeriesEpisode> {
+        val base = seasons.sortedBy { it.seasonNumber }
             .flatMap { season -> season.episodes.sortedBy { it.episodeNumber } }
+        return if (overrideSortOrder == EpisodeSortOrder.ORIGINAL) {
+            // Preserve exact v3 behavior for standard series; respect playlistPosition when present
+            if (base.any { it.playlistPosition != null }) {
+                com.example.player.EpisodeSortEngine.sortEpisodes(base, EpisodeSortOrder.ORIGINAL)
+            } else {
+                base
+            }
+        } else {
+            com.example.player.EpisodeSortEngine.sortEpisodes(base, overrideSortOrder)
+        }
+    }
 
     fun orderedCollectionMovies(): List<CollectionMovie> =
         collectionMovies.sortedWith(
@@ -171,18 +234,32 @@ data class JsonPlaylistItem(
                 .thenBy { it.releaseYear?.toIntOrNull() ?: Int.MAX_VALUE }
         )
 
-    fun findPreviousEpisode(currentEpisodeId: String?): SeriesEpisode? {
+    fun findPreviousEpisode(
+        currentEpisodeId: String?,
+        overrideSortOrder: EpisodeSortOrder = sortOrder,
+        skippedOrFailedIds: Set<String> = emptySet()
+    ): SeriesEpisode? {
         if (currentEpisodeId.isNullOrBlank()) return null
-        val ordered = allEpisodesOrdered()
-        val idx = ordered.indexOfFirst { it.id == currentEpisodeId }
-        return if (idx > 0) ordered[idx - 1] else null
+        val ordered = allEpisodesOrdered(overrideSortOrder)
+        return com.example.player.YouTubePlaybackQueueEngine.resolvePreviousPlayable(
+            orderedEpisodes = ordered,
+            currentEpisodeId = currentEpisodeId,
+            skippedOrFailedIds = skippedOrFailedIds
+        )
     }
 
-    fun findNextEpisode(currentEpisodeId: String?): SeriesEpisode? {
+    fun findNextEpisode(
+        currentEpisodeId: String?,
+        overrideSortOrder: EpisodeSortOrder = sortOrder,
+        skippedOrFailedIds: Set<String> = emptySet()
+    ): SeriesEpisode? {
         if (currentEpisodeId.isNullOrBlank()) return null
-        val ordered = allEpisodesOrdered()
-        val idx = ordered.indexOfFirst { it.id == currentEpisodeId }
-        return if (idx in 0 until ordered.lastIndex) ordered[idx + 1] else null
+        val ordered = allEpisodesOrdered(overrideSortOrder)
+        return com.example.player.YouTubePlaybackQueueEngine.resolveNextPlayable(
+            orderedEpisodes = ordered,
+            currentEpisodeId = currentEpisodeId,
+            skippedOrFailedIds = skippedOrFailedIds
+        )
     }
 
     fun findPreviousCollectionMovie(currentMovieId: String?): CollectionMovie? {

@@ -1,6 +1,6 @@
-# Playlists, Collections, External Audio, Live TV EPG, WebDAV & Hybrid CDN Guide (v1.51)
+# Playlists, Collections, External Audio, YouTube, Live TV EPG, WebDAV & Hybrid CDN Guide (v1.52)
 
-CineStream v1.51 supports **Multi-JSON Movie, Movie Collection (Franchise) & Multi-Season Series catalogs** (with unified Netflix-style center Previous/Next episode, film & M3U channel navigation and one-tap side-by-side Audio, Subtitles & Resolution switching), **Active-Mirror-First Multi-CDN Playback & Offline Download Failover** (including mixed HLS + direct MKV/MP4 mirror lists, bounded 64 KB range probing on extensionless signed TorBox/debrid URLs, strict-206 `4× → 1×` automatic fallback, and dynamic free-space limits), **automatic JSON-defined External Audio URLs** (`eg-playlist-v3.json`, both online with isolated `4 MB` HLS audio prefetching and bundled into mobile offline downloads across `.mp3`, `.ac3`, `.flac`, `.wav`, `.m4a`, and `.m3u8`), **Up-Next & Next-Film manifest pre-warming**, **v1.51 Video Freeze Auto-Recovery (`VideoFreezeWatchdog` + `TextureView` escape + forward keyframe hop)**, **v1.49–v1.50 Toggleable Auto-Sync Detector (`AutoSyncEngine` + `MkvSyncInspector`)**, **Anywhere Subtitle Placement & Dual Opacity (`SubtitlePlacementEngine` + non-dimming `SubtitlePositionPanel`)**, **Auto `SurfaceView` ↔ GPU-Matrix `TextureView` Android TV & Mobile Video Resize (`VideoResizeEngine` + non-dimming `TvResizeControlPanel`)**, **M3U / M3U8 Live TV + XMLTV EPG guides**, **Multi-Account Cloud/LAN WebDAV (TorBox, Nextcloud, NAS) & Jellyfin streaming**, **Phone-to-TV Web Remote (including `load_audio`) & Local Wi-Fi Sync**, automatic **per-movie & catalog IMDb metadata enrichment**, and a **5-Layer Hybrid In-App CDN & Transport Acceleration Engine**.
+CineStream v1.52 extends the existing Multi-JSON catalog and Series engine with **`eg-playlist-v4.json` YouTube & YouTube Music support** (individual videos/tracks, auto-loaded paginated playlists, YouTube series/episodes, manually grouped YouTube URLs, combined `watch?v=&list=` links, non-destructive `Original / Oldest First / Newest First / Title A–Z / Title Z–A` sorting synchronized with auto-next playback, and compliant official YouTube IFrame Player API playback—100% backward compatible with v1–v3 catalogs), alongside **Multi-JSON Movie, Movie Collection (Franchise) & Multi-Season Series catalogs**, **Active-Mirror-First Multi-CDN Playback & Offline Download Failover**, **automatic JSON-defined External Audio URLs (`eg-playlist-v3.json`)**, **M3U / M3U8 Live TV + XMLTV EPG guides**, **Multi-Account Cloud/LAN WebDAV (TorBox, Nextcloud, NAS) & Jellyfin streaming**, **Phone-to-TV Web Remote & Local Wi-Fi Sync**, automatic **IMDb metadata enrichment**, and the **5-Layer Hybrid In-App CDN & Transport Acceleration Engine**.
 
 ---
 
@@ -13,6 +13,7 @@ CineStream v1.51 supports **Multi-JSON Movie, Movie Collection (Franchise) & Mul
   - `eg-playlist.json` — Classic Movies & Multi-Season Series sample.
   - `eg-playlist-v2.json` — Adds **Movie Collections** (both explicit `"type": "collection"` with `movies[]` and flat `"collection"` tag auto-grouping).
   - `eg-playlist-v3.json` — Full v1.38/v1.39 schema showcasing **automatic external audio URLs** (`audios[]`, single `audio` object, and `audioUrl` string shorthands with `default` and `delayMs`) across Movies, Movie Collections, and Multi-Season Series.
+  - `eg-playlist-v4.json` — Backward-compatible v1.52 schema adding **YouTube & YouTube Music** individual videos/tracks, auto-loaded playlists, YouTube-based multi-season series, manually grouped YouTube URL arrays, combined `watch?v=&list=` `importMode` handling, non-destructive `sortOrder` defaults, and mixed v3 + YouTube catalogs.
 
 ### Supported Top-Level JSON Shapes (4 MB Safety Cap)
 1. **Wrapped catalog object:** `{ "title": "...", "cdnMirrors": [...], "headers": {...}, "items": [...] }`
@@ -255,4 +256,32 @@ https://stream.example.com/news/master.m3u8
 ## 9. Automatic IMDb Enrichment (`ImdbMetadataClient`)
 
 Any JSON Movie, Series, or **individual Movie inside a Collection** with an `imdbId` or `imdbUrl` (`tt1772240`) lacking an explicit poster, rating, year, or description is enriched asynchronously over the shared `OkHttpClient` and displayed with crisp IMDb pills on Home, Catalog, and `CollectionDetailSheet` cards.
+
+---
+
+## 10. YouTube & YouTube Music Integration (`eg-playlist-v4.json` — v1.52)
+
+CineStream v1.52 extends the existing catalog, series, and playback architecture with compliant **YouTube** and **YouTube Music** support while preserving 100% backward compatibility with `eg-playlist-v3.json`.
+
+### Supported Content Types (`eg-playlist-v4.json`)
+- `youtube_video` — Individual YouTube video (`https://www.youtube.com/watch?v=...`, `https://youtu.be/...`)
+- `youtube_playlist` — Auto-loaded YouTube playlist (`https://www.youtube.com/playlist?list=...`)
+- `youtube_music_track` — Individual YouTube Music track (`https://music.youtube.com/watch?v=...`)
+- `youtube_music_playlist` — Auto-loaded YouTube Music playlist (`https://music.youtube.com/playlist?list=...`)
+- `youtube_series` — Multi-season YouTube series with explicit `seasons[]` / `episodes[]` or manually grouped URL arrays (`videos[]` / `tracks[]` / `urls[]`)
+- Combined `watch?v=VIDEO_ID&list=PLAYLIST_ID` (and `music.youtube.com/watch?v=...&list=...`) links — configurable via `"importMode": "video" | "playlist"` in JSON, or interactively prompted when pasted directly into the Stream Dock.
+- Mixed v3 + v4 catalogs — existing HLS/DASH/MP4/MKV movies, collections, and series coexist seamlessly alongside YouTube items.
+
+### Non-Destructive Sorting & Synchronized Auto-Next (`EpisodeSortEngine` & `YouTubePlaybackQueueEngine`)
+- Choose **`Original`**, **`Oldest First`**, **`Newest First`**, **`Title A–Z`**, or **`Title Z–A`** directly inside `SeriesDetailSheet` (or pre-select via `"sortOrder"` in `eg-playlist-v4.json`).
+- Chronological sorting uses actual publication timestamps (`publishedAt`), placing items without dates deterministically at the end.
+- Both the visible list and the **Prev / Next / Continuous Auto-Next** playback queue always follow the active sort order, skipping private, deleted, or embed-restricted items cleanly without infinite loops and stopping cleanly at the end of the playlist.
+
+### Compliant Playback, Quota & Platform Limitations
+- **Official Embedded Playback Only:** YouTube & YouTube Music items play through the official **YouTube IFrame Player API** (`https://www.youtube.com/iframe_api`) inside a hardened, sandboxed `WebView` (`YouTubePlayerSurfaceHost`). Offline downloading is disabled for YouTube content, and no unauthorized media extraction or DRM bypass is performed.
+- **Metadata Loading & Quota:**
+  - Setting optional **`YOUTUBE_API_KEY`** in the AI Studio **Secrets** panel (injected via `BuildConfig.YOUTUBE_API_KEY`; see `.env.example`) enables official **YouTube Data API v3** loading with multi-page `playlistItems` pagination (up to 20 pages / 1,000 items), batched `/videos` duration & exact `publishedAt` enrichment, and upfront `embeddable`/`privacyStatus` detection. Subject to Google Cloud project daily API quota (10,000 units/day default).
+  - Without `YOUTUBE_API_KEY` (or if API quota is exhausted), CineStream falls back automatically to official keyless YouTube endpoints (**oEmbed** for single videos/tracks and the public **Atom RSS feed** for playlists, which YouTube caps at the ~15 most recent items without duration metadata).
+- **Private / Restricted / Embed-Disabled Content:** Private playlists, region-locked items, age-gated videos requiring YouTube sign-in, and videos where the uploader disabled third-party embedding (`error 101/150`) cannot be played in an embedded player and are automatically marked unavailable / skipped in playlists.
+
 

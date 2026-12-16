@@ -34,6 +34,7 @@ import com.example.model.AspectRatioMode
 import com.example.model.ChapterMarker
 import com.example.model.ChannelEpgNowNext
 import com.example.model.CollectionMovie
+import com.example.model.EpisodeSortOrder
 import com.example.model.JsonPlaylistItem
 import com.example.model.M3uEntry
 import com.example.model.SeriesEpisode
@@ -409,6 +410,10 @@ internal fun PlayerModalSheetsHost(
     onSelectCollectionMovie: (JsonPlaylistItem, CollectionMovie) -> Unit,
     onDownloadCollectionMovie: ((JsonPlaylistItem, CollectionMovie) -> Unit)?,
     onSelectSeriesEpisode: (JsonPlaylistItem, SeriesEpisode) -> Unit,
+    onSelectSeriesSortOrder: ((String, EpisodeSortOrder) -> Unit)? = null,
+    onRefreshYouTubePlaylist: ((JsonPlaylistItem) -> Unit)? = null,
+    hasYouTubeApiKey: Boolean = false,
+    onSaveYouTubeApiKey: ((String) -> Unit)? = null,
     onInteraction: () -> Unit
 ) {
     if (showSubtitleSheet) {
@@ -731,7 +736,9 @@ internal fun PlayerModalSheetsHost(
             selectedPlaylistId = selectedJsonPlaylistId,
             onSelectPlaylist = onSelectJsonPlaylist,
             onRemovePlaylist = onRemoveJsonPlaylist,
-            onAddPlaylistUrl = onAddJsonPlaylistUrl
+            onAddPlaylistUrl = onAddJsonPlaylistUrl,
+            hasYouTubeApiKey = hasYouTubeApiKey,
+            onSaveYouTubeApiKey = onSaveYouTubeApiKey
         )
     }
 
@@ -752,7 +759,11 @@ internal fun PlayerModalSheetsHost(
                 activeEpisodeId = activeEpisodeId,
                 episodeProgressMap = episodeProgressMap,
                 onDismiss = onDismissSeriesSheet,
-                onSelectEpisode = onSelectSeriesEpisode
+                onSelectEpisode = onSelectSeriesEpisode,
+                onSelectSortOrder = onSelectSeriesSortOrder?.let { cb -> { order -> cb(activeSeries.id, order) } },
+                onRefreshYouTubePlaylist = onRefreshYouTubePlaylist?.let { cb -> { cb(activeSeries) } },
+                hasYouTubeApiKey = hasYouTubeApiKey,
+                onSaveYouTubeApiKey = onSaveYouTubeApiKey
             )
         }
     }

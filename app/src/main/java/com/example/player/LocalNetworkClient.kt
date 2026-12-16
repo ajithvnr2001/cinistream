@@ -65,9 +65,12 @@ class LocalNetworkClient(
             .build()
     }
 
+    private val s3Client: S3Client by lazy { S3Client(okHttpClient) }
+
     companion object {
         const val TYPE_WEBDAV = "WEBDAV"
         const val TYPE_JELLYFIN = "JELLYFIN"
+        const val TYPE_S3 = "S3"
         const val TORBOX_WEBDAV_URL = "https://webdav.torbox.app/"
         private const val MAX_PROPFIND_REDIRECTS = 5
 
@@ -408,7 +411,7 @@ class LocalNetworkClient(
             )
         }
 
-        private fun detectSubtitleMimeAndBadge(fileName: String): Pair<String, String> {
+        internal fun detectSubtitleMimeAndBadge(fileName: String): Pair<String, String> {
             return when (fileName.substringAfterLast('.', "").lowercase(Locale.US)) {
                 "vtt" -> MimeTypes.TEXT_VTT to "VTT"
                 "ass" -> MimeTypes.TEXT_SSA to "ASS"
@@ -418,7 +421,7 @@ class LocalNetworkClient(
             }
         }
 
-        private fun detectFormatFromNameOrMime(fileName: String, contentType: String?): StreamFormat {
+        internal fun detectFormatFromNameOrMime(fileName: String, contentType: String?): StreamFormat {
             val fromName = MediaFormatDetector.detectFormat(fileName)
             if (fromName != StreamFormat.AUTO) return fromName
             val mime = contentType?.substringBefore(';')?.trim()?.lowercase(Locale.US).orEmpty()
@@ -482,13 +485,26 @@ class LocalNetworkClient(
         baseUrl: String,
         serverType: String,
         username: String,
-        secret: String
+        secret: String,
+        region: String = "auto",
+        bucketName: String = "",
+        pathStyle: Boolean = true
     ): NetworkConnectionTestResult = withContext(Dispatchers.IO) {
         val cleanUrl = normalizeBaseUrl(baseUrl)
         if (cleanUrl.isBlank()) {
             return@withContext NetworkConnectionTestResult(
                 isSuccess = false,
                 message = "Enter a valid http:// or https:// server URL."
+            )
+        }
+        if (serverType.equals(TYPE_S3, ignoreCase = true)) {
+            return@withContext s3Client.testConnection(
+                endpointUrl = cleanUrl,
+                accessKeyId = username,
+                secretAccessKey = secret,
+                region = region,
+                defaultBucket = bucketName,
+                pathStyle = pathStyle
             )
         }
         val result = when (serverType.uppercase(Locale.US)) {
@@ -525,6 +541,7 @@ class LocalNetworkClient(
             )
         }
         return@withContext when (server.serverType.uppercase(Locale.US)) {
+            TYPE_S3 -> s3Client.browse(server, folderPathOrId)
             TYPE_JELLYFIN -> browseJellyfin(baseUrl, secret, folderPathOrId)
             else -> {
                 val target = folderPathOrId?.takeIf { it.isNotBlank() } ?: baseUrl

@@ -473,3 +473,20 @@ private val _formatAlignCenter by lazy {
 val Icons.Rounded.OpenWith: ImageVector get() = _openWith
 val Icons.Rounded.FormatAlignCenter: ImageVector get() = _formatAlignCenter
 
+private val _cloud by lazy {
+    roundedIcon(
+        "Cloud",
+        "M19.35,10.04C18.67,6.59 15.64,4 12,4C9.11,4 6.6,5.64 5.35,8.04C2.34,8.36 0,10.91 0,14c0,3.31 2.69,6 6,6h13c2.76,0 5,-2.24 5,-5C24,12.36 21.95,10.22 19.35,10.04z"
+    )
+}
+
+private val _storage by lazy {
+    roundedIcon(
+        "Storage",
+        "M4,20h16c1.1,0 2,-0.9 2,-2s-0.9,-2 -2,-2H4c-1.1,0 -2,0.9 -2,2S2.9,20 4,20zM4,17h2v2H4V17zM2,6c0,1.1 0.9,2 2,2h16c1.1,0 2,-0.9 2,-2s-0.9,-2 -2,-2H4C2.9,4 2,4.9 2,6zM6,7H4V5h2V7zM4,14h16c1.1,0 2,-0.9 2,-2s-0.9,-2 -2,-2H4c-1.1,0 -2,0.9 -2,2S2.9,14 4,14zM4,11h2v2H4V11z"
+    )
+}
+
+val Icons.Rounded.Cloud: ImageVector get() = _cloud
+val Icons.Rounded.Storage: ImageVector get() = _storage
+

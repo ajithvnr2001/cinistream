@@ -110,10 +110,13 @@ interface OfflineDownloadDao {
 data class NetworkServerEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0L,
     val name: String,
-    val serverType: String, // WEBDAV or JELLYFIN
+    val serverType: String, // WEBDAV, JELLYFIN, or S3
     val baseUrl: String,
-    val usernameEnc: String = "",
-    val secretEnc: String = "", // Encrypted password or Jellyfin API key via CredentialVault
+    val usernameEnc: String = "", // Encrypted WebDAV username or S3 Access Key ID
+    val secretEnc: String = "", // Encrypted password, Jellyfin API key, or S3 Secret Access Key via CredentialVault
+    val region: String = "auto", // S3 region (e.g. auto, us-east-1, eu-central-2)
+    val bucketName: String = "", // Optional S3 bucket filter (blank = list all buckets)
+    val pathStyle: Boolean = true, // S3 path-style (true) vs virtual-hosted-style (false)
     val createdAt: Long = System.currentTimeMillis()
 )
 

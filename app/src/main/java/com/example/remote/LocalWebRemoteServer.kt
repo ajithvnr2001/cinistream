@@ -23,6 +23,7 @@ enum class RemotePushAction(val formValue: String, val label: String) {
     LOAD_SUBTITLE("load_subtitle", "Attach Subtitle URL"),
     LOAD_EPG("load_epg", "Load XMLTV EPG Guide URL"),
     SET_NORDVPN_TOKEN("nordvpn_token", "Connect NordVPN Access Key"),
+    SET_YOUTUBE_API_KEY("youtube_api_key", "Save YouTube Data API Key"),
     IMPORT_SYNC_JSON("import_sync", "Import Phone ↔ TV Sync Snapshot")
 }
 

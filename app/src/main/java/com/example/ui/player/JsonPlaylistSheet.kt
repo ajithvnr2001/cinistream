@@ -21,6 +21,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
@@ -67,6 +68,7 @@ import com.example.ui.theme.CinemaAmber
 import com.example.ui.theme.ObsidianOutline
 import com.example.ui.theme.ObsidianSurface
 import com.example.ui.theme.ObsidianSurfaceHigh
+import com.example.ui.theme.SignalRose
 import com.example.ui.theme.StreamCyan
 import com.example.ui.theme.SubtitleEmerald
 import com.example.viewmodel.LoadedJsonPlaylist
@@ -87,7 +89,9 @@ fun JsonPlaylistSheet(
     selectedPlaylistId: String? = null,
     onSelectPlaylist: (String?) -> Unit = {},
     onRemovePlaylist: ((String) -> Unit)? = null,
-    onAddPlaylistUrl: ((String) -> Unit)? = null
+    onAddPlaylistUrl: ((String) -> Unit)? = null,
+    hasYouTubeApiKey: Boolean = false,
+    onSaveYouTubeApiKey: ((String) -> Unit)? = null
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val firstItemFocusRequester = remember { FocusRequester() }
@@ -95,6 +99,7 @@ fun JsonPlaylistSheet(
     var selectedCategory by rememberSaveable { mutableStateOf("All") }
     var selectedTypeFilter by rememberSaveable { mutableStateOf("ALL") }
     var showAddUrlDialog by rememberSaveable { mutableStateOf(false) }
+    var showYouTubeApiKeyDialog by rememberSaveable { mutableStateOf(false) }
 
     LaunchedEffect(selectedPlaylistId) {
         selectedCategory = "All"
@@ -202,6 +207,20 @@ fun JsonPlaylistSheet(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
+                    if (onSaveYouTubeApiKey != null) {
+                        IconButton(
+                            onClick = { showYouTubeApiKeyDialog = true },
+                            modifier = Modifier
+                                .tvFocusHighlight(shape = CircleShape)
+                                .testTag("json_sheet_youtube_api_key_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Key,
+                                contentDescription = if (hasYouTubeApiKey) "Update YouTube API key" else "Enter YouTube API key",
+                                tint = if (hasYouTubeApiKey) SubtitleEmerald else SignalRose
+                            )
+                        }
+                    }
                     if (onAddPlaylistUrl != null) {
                         IconButton(
                             onClick = { showAddUrlDialog = true },
@@ -410,8 +429,16 @@ fun JsonPlaylistSheet(
                                     }
                                     if (item.isSeries) {
                                         SubtitlePillBadge(
-                                            text = "SERIES · ${item.seasons.size}S · ${item.totalEpisodes} EP",
-                                            accent = CinemaAmber
+                                            text = if (item.isYouTube) {
+                                                item.seriesBadgeLabel ?: "YT PLAYLIST"
+                                            } else {
+                                                "SERIES · ${item.seasons.size}S · ${item.totalEpisodes} EP"
+                                            },
+                                            accent = when {
+                                                item.isYouTubeMusic -> StreamCyan
+                                                item.isYouTube -> SignalRose
+                                                else -> CinemaAmber
+                                            }
                                         )
                                     } else if (item.isCollection) {
                                         SubtitlePillBadge(
@@ -490,6 +517,17 @@ fun JsonPlaylistSheet(
             onConfirm = { url ->
                 onAddPlaylistUrl(url)
                 showAddUrlDialog = false
+            }
+        )
+    }
+
+    if (showYouTubeApiKeyDialog && onSaveYouTubeApiKey != null) {
+        YouTubeApiKeyDialog(
+            hasExistingKey = hasYouTubeApiKey,
+            onDismiss = { showYouTubeApiKeyDialog = false },
+            onSaveKey = { key ->
+                onSaveYouTubeApiKey(key)
+                showYouTubeApiKeyDialog = false
             }
         )
     }

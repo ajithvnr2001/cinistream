@@ -3,12 +3,14 @@ package com.example.player
 import android.content.Context
 import android.net.Uri
 import com.example.model.CollectionMovie
+import com.example.model.EpisodeSortOrder
 import com.example.model.JsonPlaylistItem
 import com.example.model.MediaContentType
 import com.example.model.PlaylistAudioSpec
 import com.example.model.SeriesEpisode
 import com.example.model.SeriesSeason
 import com.example.model.StreamFormat
+import com.example.model.YouTubeImportMode
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
@@ -206,8 +208,10 @@ class JsonPlaylistParser(
 
         val deduped = collected.distinctBy { item ->
             when {
+                item.isYouTubePlaylist -> "ytpl::${if (item.isYouTubeMusic) "ytm" else "yt"}::${item.youtubePlaylistId}"
                 item.isSeries -> "series::${item.id}"
                 item.isCollection -> "collection::${item.id}"
+                !item.youtubeVideoId.isNullOrBlank() -> "ytv::${if (item.isYouTubeMusic) "ytm" else "yt"}::${item.youtubeVideoId}"
                 else -> "movie::${item.url}"
             }
         }
@@ -243,7 +247,11 @@ class JsonPlaylistParser(
             "results" to null,
             "data" to null,
             "catalog" to null,
-            "tracks" to null
+            "tracks" to null,
+            "youtube" to null,
+            "youtubePlaylists" to MediaContentType.SERIES,
+            "youtube_playlists" to MediaContentType.SERIES,
+            "music" to null
         )
 
         for ((key, hint) in preferredKeys) {
@@ -297,7 +305,10 @@ class JsonPlaylistParser(
                 obj.optJSONArray("episodes") != null ||
                 obj.optJSONArray("movies") != null ||
                 obj.optJSONArray("films") != null ||
-                obj.optJSONArray("parts") != null
+                obj.optJSONArray("parts") != null ||
+                obj.optJSONArray("videos") != null ||
+                obj.optJSONArray("tracks") != null ||
+                obj.optJSONArray("urls") != null
 
             if (flatCollectionName != null && !isExplicitContainer) {
                 val itemHeaders = mergeHeaders(playlistHeaders, extractHeaders(obj))
@@ -388,6 +399,33 @@ class JsonPlaylistParser(
     ): JsonPlaylistItem? {
         val rawContentType = obj.optFirstString("contentType", "content_type", "mediaType", "media_type", "kind", "type")
             ?.lowercase(Locale.ROOT)
+        val sortOrder = EpisodeSortOrder.fromKey(
+            obj.optFirstString("sortOrder", "sort_order", "sort", "defaultSort", "default_sort")
+        )
+        val importMode = YouTubeImportMode.fromKey(
+            obj.optFirstString("importMode", "import_mode", "youtubeImportMode", "playlistImportMode")
+        )
+        val rawUrlCandidate = extractStreamUrl(obj)
+            ?: obj.optFirstString("playlistUrl", "playlist_url", "youtubeUrl", "youtube_url")
+        val explicitPlaylistId = obj.optFirstString("playlistId", "playlist_id", "youtubePlaylistId", "youtube_playlist_id")
+            ?.takeIf { YouTubeUrlParser.isValidPlaylistId(it) }
+        val explicitVideoId = obj.optFirstString("videoId", "video_id", "youtubeVideoId", "youtube_video_id")
+            ?.takeIf { YouTubeUrlParser.isValidVideoId(it) }
+        val parsedYtUrl = rawUrlCandidate?.let { YouTubeUrlParser.parse(it) }
+
+        val resolvedPlaylistId = explicitPlaylistId ?: parsedYtUrl?.playlistId
+        val resolvedVideoId = explicitVideoId ?: parsedYtUrl?.videoId
+        val isYtMusicFlag = obj.optBooleanOrNull("isYouTubeMusic", "is_youtube_music", "youtubeMusic")
+            ?: (parsedYtUrl?.isYouTubeMusic == true ||
+                rawContentType?.contains("youtube_music") == true ||
+                rawContentType == "ytm" ||
+                rawContentType == "music_track" ||
+                rawContentType == "music_playlist")
+
+        val hasGroupedYouTubeArray = obj.optJSONArray("videos") != null ||
+            obj.optJSONArray("tracks") != null ||
+            obj.optJSONArray("urls") != null
+
         val hasCollectionMovies = obj.optJSONArray("movies") != null ||
             obj.optJSONArray("films") != null ||
             obj.optJSONArray("parts") != null
@@ -402,17 +440,37 @@ class JsonPlaylistParser(
             (defaultTypeHint == MediaContentType.COLLECTION &&
                 (hasCollectionMovies || obj.optJSONArray("items") != null || obj.optJSONArray("videos") != null))
 
-        val hasSeasonsOrEpisodes = obj.optJSONArray("seasons") != null || obj.optJSONArray("episodes") != null
+        val isExplicitYouTubePlaylist = !resolvedPlaylistId.isNullOrBlank() && when {
+            importMode == YouTubeImportMode.VIDEO_ONLY -> false
+            importMode == YouTubeImportMode.PLAYLIST -> true
+            rawContentType in setOf("youtube_video", "youtube_music_track", "video", "track", "movie") -> false
+            rawContentType in setOf("youtube_playlist", "youtube_music_playlist", "playlist", "youtube_series", "series") -> true
+            parsedYtUrl?.isPlaylistOnly == true -> true
+            parsedYtUrl?.isCombinedVideoAndPlaylist == true -> true
+            else -> explicitPlaylistId != null && resolvedVideoId == null
+        }
+
+        val hasSeasonsOrEpisodes = obj.optJSONArray("seasons") != null ||
+            obj.optJSONArray("episodes") != null ||
+            (!isCollectionObject && hasGroupedYouTubeArray)
         val isSeriesObject = !isCollectionObject && (
             hasSeasonsOrEpisodes ||
+                isExplicitYouTubePlaylist ||
                 rawContentType == "series" ||
+                rawContentType == "youtube_series" ||
+                rawContentType == "youtube_playlist" ||
+                rawContentType == "youtube_music_playlist" ||
                 rawContentType == "show" ||
                 rawContentType == "tv" ||
                 rawContentType == "tvshow" ||
                 (defaultTypeHint == MediaContentType.SERIES && hasSeasonsOrEpisodes)
             )
 
-        val itemId = obj.optFirstString("id") ?: UUID.randomUUID().toString()
+        val itemId = obj.optFirstString("id") ?: when {
+            isExplicitYouTubePlaylist && !resolvedPlaylistId.isNullOrBlank() ->
+                YouTubeMetadataClient.buildPlaylistItemId(resolvedPlaylistId, isYtMusicFlag)
+            else -> UUID.randomUUID().toString()
+        }
         val itemHeaders = mergeHeaders(playlistHeaders, extractHeaders(obj))
 
         if (isCollectionObject) {
@@ -466,15 +524,34 @@ class JsonPlaylistParser(
                 seriesObj = obj,
                 seriesId = itemId,
                 playlistMirrors = playlistMirrors,
-                inheritedHeaders = itemHeaders
+                inheritedHeaders = itemHeaders,
+                defaultIsYouTubeMusic = isYtMusicFlag
             )
-            if (seasons.isEmpty()) return null
+            if (seasons.isEmpty() && !isExplicitYouTubePlaylist) return null
 
-            val firstEp = seasons.first().episodes.first()
+            val firstEp = seasons.firstOrNull()?.episodes?.firstOrNull()
+            val isYtSeries = isExplicitYouTubePlaylist ||
+                isYtMusicFlag ||
+                rawContentType?.startsWith("youtube") == true ||
+                seasons.any { s -> s.episodes.any { it.isYouTube } }
+
+            val defaultSeriesTitle = when {
+                isExplicitYouTubePlaylist && isYtMusicFlag -> "YouTube Music Playlist"
+                isExplicitYouTubePlaylist -> "YouTube Playlist"
+                else -> "Untitled Series"
+            }
             val title = obj.optFirstString("title", "name", "seriesTitle", "series_title", "showName")
-                ?.takeIf { it.isNotBlank() } ?: "Untitled Series"
-            val group = extractGroup(obj) ?: if (defaultGroup == "Movies") "Series" else defaultGroup
+                ?.takeIf { it.isNotBlank() } ?: defaultSeriesTitle
+            val defaultSeriesGroup = when {
+                isYtMusicFlag -> "YouTube Music"
+                isYtSeries -> "YouTube"
+                defaultGroup == "Movies" -> "Series"
+                else -> defaultGroup
+            }
+            val group = extractGroup(obj) ?: defaultSeriesGroup
             val imageUrl = extractImageUrl(obj)
+                ?: firstEp?.imageUrl
+                ?: resolvedVideoId?.let { YouTubeUrlParser.buildThumbnailUrl(it) }
             val imdbRaw = obj.optFirstString(
                 "imdbId", "imdb_id", "imdb", "imdbUrl", "imdb_url", "imdbLink", "imdb_link", "tconst", "tt"
             )
@@ -484,40 +561,83 @@ class JsonPlaylistParser(
             val year = obj.optFirstString("year", "releaseYear", "release_year", "datePublished")
                 ?.let { Regex("""\b(19|20)\d{2}\b""").find(it)?.value ?: it }
             val description = obj.optFirstString("description", "plot", "overview", "synopsis", "summary")
+            val channelOrArtist = obj.optFirstString("channel", "channelTitle", "channel_title", "artist", "author")
+            val publishedAtIso = obj.optFirstString("publishedAt", "published_at", "publishedDate", "published_date")
+            val seriesUrl = when {
+                !resolvedPlaylistId.isNullOrBlank() ->
+                    YouTubeUrlParser.buildCanonicalPlaylistUrl(resolvedPlaylistId, isYtMusicFlag)
+                firstEp != null -> firstEp.url
+                !rawUrlCandidate.isNullOrBlank() -> rawUrlCandidate
+                else -> ""
+            }
+            val seriesFormat = when {
+                isYtMusicFlag -> StreamFormat.YOUTUBE_MUSIC
+                isYtSeries -> firstEp?.format?.takeIf { it.isYouTubeFormat } ?: StreamFormat.YOUTUBE
+                else -> firstEp?.format ?: StreamFormat.AUTO
+            }
 
             return JsonPlaylistItem(
                 id = itemId,
                 title = title,
-                url = firstEp.url,
+                url = seriesUrl,
                 groupTitle = group,
-                format = firstEp.format,
+                format = seriesFormat,
                 imageUrl = imageUrl,
                 imdbId = imdbId,
                 imdbRating = rating,
                 releaseYear = year,
                 description = description,
-                subtitleUrl = firstEp.subtitleUrl,
-                subtitleLabel = firstEp.subtitleLabel,
+                subtitleUrl = firstEp?.subtitleUrl,
+                subtitleLabel = firstEp?.subtitleLabel,
                 contentType = MediaContentType.SERIES,
-                mirrors = firstEp.mirrors,
+                mirrors = firstEp?.mirrors.orEmpty(),
                 headers = itemHeaders,
                 seasons = seasons,
-                externalAudios = firstEp.externalAudios
+                externalAudios = firstEp?.externalAudios.orEmpty(),
+                youtubeVideoId = resolvedVideoId,
+                youtubePlaylistId = if (isExplicitYouTubePlaylist) resolvedPlaylistId else null,
+                youtubeImportMode = if (isExplicitYouTubePlaylist) YouTubeImportMode.PLAYLIST else importMode,
+                isYouTubeMusic = isYtMusicFlag,
+                channelOrArtist = channelOrArtist,
+                publishedAtIso = publishedAtIso,
+                publishedAtEpochMs = YouTubeUrlParser.parseIso8601ToEpochMs(publishedAtIso),
+                sortOrder = sortOrder
             )
         }
 
-        // Standard Movie / Single Stream item
-        val streamUrl = extractStreamUrl(obj) ?: return null
+        // Standard Movie / Single Stream / Individual YouTube Video or YouTube Music Track
+        val streamUrl = rawUrlCandidate
+            ?: resolvedVideoId?.let { YouTubeUrlParser.buildCanonicalWatchUrl(it, isYtMusicFlag) }
+            ?: return null
         if (!MediaFormatDetector.isValidMediaLink(streamUrl)) return null
 
+        val canonicalUrl = if (!resolvedVideoId.isNullOrBlank() && parsedYtUrl != null) {
+            if (importMode == YouTubeImportMode.VIDEO_ONLY) {
+                YouTubeUrlParser.buildCanonicalWatchUrl(resolvedVideoId, isYtMusicFlag)
+            } else {
+                parsedYtUrl.normalizedUrl
+            }
+        } else {
+            streamUrl
+        }
+
         val rawTitle = obj.optFirstString("title", "name", "label", "movieName", "movie_name", "channel")
-        val title = rawTitle?.takeIf { it.isNotBlank() } ?: MediaFormatDetector.inferTitle(streamUrl)
+        val title = rawTitle?.takeIf { it.isNotBlank() } ?: MediaFormatDetector.inferTitle(canonicalUrl)
 
         val formatHint = obj.optFirstString("format", "mimeType", "mime_type", "type")
-        val format = resolveFormat(formatHint, streamUrl)
+        val format = when {
+            isYtMusicFlag -> StreamFormat.YOUTUBE_MUSIC
+            !resolvedVideoId.isNullOrBlank() || parsedYtUrl != null -> StreamFormat.YOUTUBE
+            else -> resolveFormat(formatHint, canonicalUrl)
+        }
 
-        val group = extractGroup(obj) ?: defaultGroup
+        val group = extractGroup(obj) ?: when {
+            isYtMusicFlag -> "YouTube Music"
+            format == StreamFormat.YOUTUBE -> "YouTube"
+            else -> defaultGroup
+        }
         val imageUrl = extractImageUrl(obj)
+            ?: resolvedVideoId?.let { YouTubeUrlParser.buildThumbnailUrl(it) }
         val imdbRaw = obj.optFirstString(
             "imdbId", "imdb_id", "imdb", "imdbUrl", "imdb_url", "imdbLink", "imdb_link", "tconst", "tt"
         )
@@ -525,24 +645,31 @@ class JsonPlaylistParser(
             ?: ImdbMetadataClient.extractImdbId(obj.optFirstString("id"))
 
         val rating = extractRating(obj)
+        val publishedAtIso = obj.optFirstString("publishedAt", "published_at", "publishedDate", "published_date")
         val year = obj.optFirstString("year", "releaseYear", "release_year", "datePublished")
             ?.let { Regex("""\b(19|20)\d{2}\b""").find(it)?.value ?: it }
+            ?: publishedAtIso?.let { Regex("""\b(19|20)\d{2}\b""").find(it)?.value }
         val description = obj.optFirstString("description", "plot", "overview", "synopsis", "summary")
+        val channelOrArtist = obj.optFirstString("channel", "channelTitle", "channel_title", "artist", "author")
         val subtitlePair = extractSubtitle(obj)
         val externalAudios = extractExternalAudios(obj)
 
-        val explicitMirrors = extractItemMirrors(obj, primaryUrl = streamUrl)
-        val resolvedCandidates = CdnMirrorResolver.buildCandidateUrls(
-            primaryUrl = streamUrl,
-            itemMirrors = explicitMirrors,
-            playlistCdnMirrors = playlistMirrors
-        )
+        val explicitMirrors = extractItemMirrors(obj, primaryUrl = canonicalUrl)
+        val resolvedCandidates = if (format.isYouTubeFormat) {
+            listOf(canonicalUrl)
+        } else {
+            CdnMirrorResolver.buildCandidateUrls(
+                primaryUrl = canonicalUrl,
+                itemMirrors = explicitMirrors,
+                playlistCdnMirrors = playlistMirrors
+            )
+        }
         val backupMirrors = resolvedCandidates.drop(1)
 
         return JsonPlaylistItem(
             id = itemId,
             title = title,
-            url = streamUrl,
+            url = canonicalUrl,
             groupTitle = group,
             format = format,
             imageUrl = imageUrl,
@@ -556,7 +683,15 @@ class JsonPlaylistParser(
             mirrors = backupMirrors,
             headers = itemHeaders,
             seasons = emptyList(),
-            externalAudios = externalAudios
+            externalAudios = externalAudios,
+            youtubeVideoId = resolvedVideoId,
+            youtubePlaylistId = if (importMode == YouTubeImportMode.VIDEO_ONLY) null else resolvedPlaylistId,
+            youtubeImportMode = importMode,
+            isYouTubeMusic = isYtMusicFlag,
+            channelOrArtist = channelOrArtist,
+            publishedAtIso = publishedAtIso,
+            publishedAtEpochMs = YouTubeUrlParser.parseIso8601ToEpochMs(publishedAtIso),
+            sortOrder = sortOrder
         )
     }
 
@@ -564,7 +699,8 @@ class JsonPlaylistParser(
         seriesObj: JSONObject,
         seriesId: String,
         playlistMirrors: List<String>,
-        inheritedHeaders: Map<String, String>
+        inheritedHeaders: Map<String, String>,
+        defaultIsYouTubeMusic: Boolean = false
     ): List<SeriesSeason> {
         val seasonsArray = seriesObj.optJSONArray("seasons")
         if (seasonsArray != null && seasonsArray.length() > 0) {
@@ -578,18 +714,21 @@ class JsonPlaylistParser(
                 val episodesArr = seasonObj.optJSONArray("episodes")
                     ?: seasonObj.optJSONArray("items")
                     ?: seasonObj.optJSONArray("videos")
+                    ?: seasonObj.optJSONArray("tracks")
+                    ?: seasonObj.optJSONArray("urls")
                     ?: continue
 
                 val episodes = mutableListOf<SeriesEpisode>()
                 for (eIdx in 0 until episodesArr.length()) {
-                    val epObj = episodesArr.optJSONObject(eIdx) ?: continue
-                    parseEpisodeObject(
-                        epObj = epObj,
+                    parseEpisodeEntry(
+                        rawEntry = episodesArr.opt(eIdx),
                         seriesId = seriesId,
                         defaultSeasonNum = seasonNum,
                         defaultEpisodeNum = eIdx + 1,
+                        defaultPlaylistPos = eIdx,
                         playlistMirrors = playlistMirrors,
-                        inheritedHeaders = seasonHeaders
+                        inheritedHeaders = seasonHeaders,
+                        defaultIsYouTubeMusic = defaultIsYouTubeMusic
                     )?.let { episodes.add(it) }
                 }
 
@@ -608,33 +747,92 @@ class JsonPlaylistParser(
             }
         }
 
-        // Flat "episodes": [...] fallback (grouped automatically by seasonNumber, defaulting to Season 1)
-        val flatEpisodesArr = seriesObj.optJSONArray("episodes") ?: return emptyList()
+        // Flat "episodes" / "videos" / "tracks" / "urls" fallback (grouped automatically by seasonNumber, defaulting to Season 1)
+        val flatEpisodesArr = seriesObj.optJSONArray("episodes")
+            ?: seriesObj.optJSONArray("videos")
+            ?: seriesObj.optJSONArray("tracks")
+            ?: seriesObj.optJSONArray("urls")
+            ?: return emptyList()
         val flatEpisodes = mutableListOf<SeriesEpisode>()
         for (eIdx in 0 until flatEpisodesArr.length()) {
-            val epObj = flatEpisodesArr.optJSONObject(eIdx) ?: continue
-            val seasonNum = epObj.optIntOrNull("season", "seasonNumber", "season_number") ?: 1
-            parseEpisodeObject(
-                epObj = epObj,
+            val rawEntry = flatEpisodesArr.opt(eIdx)
+            val seasonNum = (rawEntry as? JSONObject)
+                ?.optIntOrNull("season", "seasonNumber", "season_number") ?: 1
+            parseEpisodeEntry(
+                rawEntry = rawEntry,
                 seriesId = seriesId,
                 defaultSeasonNum = seasonNum,
                 defaultEpisodeNum = eIdx + 1,
+                defaultPlaylistPos = eIdx,
                 playlistMirrors = playlistMirrors,
-                inheritedHeaders = inheritedHeaders
+                inheritedHeaders = inheritedHeaders,
+                defaultIsYouTubeMusic = defaultIsYouTubeMusic
             )?.let { flatEpisodes.add(it) }
         }
         if (flatEpisodes.isEmpty()) return emptyList()
 
+        val defaultSeasonLabel = if (defaultIsYouTubeMusic) "Tracks" else null
         return flatEpisodes
             .groupBy { it.seasonNumber }
             .toSortedMap()
             .map { (seasonNum, eps) ->
                 SeriesSeason(
                     seasonNumber = seasonNum,
-                    title = "Season $seasonNum",
+                    title = if (seasonNum == 1 && defaultSeasonLabel != null) defaultSeasonLabel else "Season $seasonNum",
                     episodes = eps.sortedBy { it.episodeNumber }
                 )
             }
+    }
+
+    private fun parseEpisodeEntry(
+        rawEntry: Any?,
+        seriesId: String,
+        defaultSeasonNum: Int,
+        defaultEpisodeNum: Int,
+        defaultPlaylistPos: Int,
+        playlistMirrors: List<String>,
+        inheritedHeaders: Map<String, String>,
+        defaultIsYouTubeMusic: Boolean
+    ): SeriesEpisode? {
+        return when (rawEntry) {
+            is String -> {
+                val url = rawEntry.trim()
+                if (!MediaFormatDetector.isValidMediaLink(url)) return null
+                val parsedYt = YouTubeUrlParser.parse(url)
+                val isYtMusic = parsedYt?.isYouTubeMusic == true || defaultIsYouTubeMusic
+                val format = when {
+                    parsedYt != null && isYtMusic -> StreamFormat.YOUTUBE_MUSIC
+                    parsedYt != null -> StreamFormat.YOUTUBE
+                    else -> MediaFormatDetector.detectFormat(url)
+                }
+                val videoId = parsedYt?.videoId
+                SeriesEpisode(
+                    id = "${seriesId}_s${defaultSeasonNum}_e${defaultEpisodeNum}",
+                    seasonNumber = defaultSeasonNum,
+                    episodeNumber = defaultEpisodeNum,
+                    title = MediaFormatDetector.inferTitle(url),
+                    url = parsedYt?.normalizedUrl ?: url,
+                    headers = inheritedHeaders,
+                    format = format,
+                    imageUrl = videoId?.let { YouTubeUrlParser.buildThumbnailUrl(it) },
+                    youtubeVideoId = videoId,
+                    playlistPosition = defaultPlaylistPos,
+                    isAvailable = true,
+                    isYouTubeMusic = isYtMusic
+                )
+            }
+            is JSONObject -> parseEpisodeObject(
+                epObj = rawEntry,
+                seriesId = seriesId,
+                defaultSeasonNum = defaultSeasonNum,
+                defaultEpisodeNum = defaultEpisodeNum,
+                defaultPlaylistPos = defaultPlaylistPos,
+                playlistMirrors = playlistMirrors,
+                inheritedHeaders = inheritedHeaders,
+                defaultIsYouTubeMusic = defaultIsYouTubeMusic
+            )
+            else -> null
+        }
     }
 
     private fun parseEpisodeObject(
@@ -642,29 +840,57 @@ class JsonPlaylistParser(
         seriesId: String,
         defaultSeasonNum: Int,
         defaultEpisodeNum: Int,
+        defaultPlaylistPos: Int,
         playlistMirrors: List<String>,
-        inheritedHeaders: Map<String, String>
+        inheritedHeaders: Map<String, String>,
+        defaultIsYouTubeMusic: Boolean = false
     ): SeriesEpisode? {
-        val streamUrl = extractStreamUrl(epObj) ?: return null
-        if (!MediaFormatDetector.isValidMediaLink(streamUrl)) return null
+        val explicitVideoId = epObj.optFirstString("videoId", "video_id", "youtubeVideoId", "youtube_video_id")
+            ?.takeIf { YouTubeUrlParser.isValidVideoId(it) }
+        val rawStreamUrl = extractStreamUrl(epObj)
+            ?: explicitVideoId?.let { YouTubeUrlParser.buildCanonicalWatchUrl(it, defaultIsYouTubeMusic) }
+            ?: return null
+        if (!MediaFormatDetector.isValidMediaLink(rawStreamUrl)) return null
+
+        val parsedYt = YouTubeUrlParser.parse(rawStreamUrl)
+        val videoId = explicitVideoId ?: parsedYt?.videoId
+        val isYtMusic = epObj.optBooleanOrNull("isYouTubeMusic", "is_youtube_music")
+            ?: (parsedYt?.isYouTubeMusic == true || defaultIsYouTubeMusic)
+        val streamUrl = if (parsedYt != null && !videoId.isNullOrBlank()) {
+            YouTubeUrlParser.buildCanonicalWatchUrl(videoId, isYtMusic)
+        } else {
+            rawStreamUrl
+        }
 
         val seasonNum = epObj.optIntOrNull("season", "seasonNumber", "season_number") ?: defaultSeasonNum
         val episodeNum = epObj.optIntOrNull("episode", "episodeNumber", "episode_number", "number") ?: defaultEpisodeNum
+        val playlistPosition = epObj.optIntOrNull("playlistPosition", "playlist_position", "position")
+            ?: if (!videoId.isNullOrBlank()) defaultPlaylistPos else null
         val epId = epObj.optFirstString("id") ?: "${seriesId}_s${seasonNum}_e${episodeNum}"
         val title = epObj.optFirstString("title", "name", "episodeTitle", "episode_title")
-            ?.takeIf { it.isNotBlank() } ?: "Episode $episodeNum"
+            ?.takeIf { it.isNotBlank() } ?: if (!videoId.isNullOrBlank()) MediaFormatDetector.inferTitle(streamUrl) else "Episode $episodeNum"
 
         val formatHint = epObj.optFirstString("format", "mimeType", "mime_type", "type")
-        val format = resolveFormat(formatHint, streamUrl)
+        val format = when {
+            !videoId.isNullOrBlank() && isYtMusic -> StreamFormat.YOUTUBE_MUSIC
+            !videoId.isNullOrBlank() -> StreamFormat.YOUTUBE
+            else -> resolveFormat(formatHint, streamUrl)
+        }
         val subtitlePair = extractSubtitle(epObj)
         val externalAudios = extractExternalAudios(epObj)
         val explicitMirrors = extractItemMirrors(epObj, primaryUrl = streamUrl)
-        val backupMirrors = CdnMirrorResolver.buildCandidateUrls(
-            primaryUrl = streamUrl,
-            itemMirrors = explicitMirrors,
-            playlistCdnMirrors = playlistMirrors
-        ).drop(1)
+        val backupMirrors = if (format.isYouTubeFormat) {
+            emptyList()
+        } else {
+            CdnMirrorResolver.buildCandidateUrls(
+                primaryUrl = streamUrl,
+                itemMirrors = explicitMirrors,
+                playlistCdnMirrors = playlistMirrors
+            ).drop(1)
+        }
         val epHeaders = mergeHeaders(inheritedHeaders, extractHeaders(epObj))
+        val publishedAtIso = epObj.optFirstString("publishedAt", "published_at", "publishedDate", "published_date")
+        val isAvailable = epObj.optBooleanOrNull("isAvailable", "available", "playable") ?: true
 
         return SeriesEpisode(
             id = epId,
@@ -677,10 +903,18 @@ class JsonPlaylistParser(
             format = format,
             description = epObj.optFirstString("description", "plot", "overview", "synopsis", "summary"),
             durationLabel = epObj.optFirstString("duration", "runtime", "length"),
-            imageUrl = extractImageUrl(epObj),
+            imageUrl = extractImageUrl(epObj) ?: videoId?.let { YouTubeUrlParser.buildThumbnailUrl(it) },
             subtitleUrl = subtitlePair?.first,
             subtitleLabel = subtitlePair?.second,
-            externalAudios = externalAudios
+            externalAudios = externalAudios,
+            youtubeVideoId = videoId,
+            publishedAtIso = publishedAtIso,
+            publishedAtEpochMs = YouTubeUrlParser.parseIso8601ToEpochMs(publishedAtIso),
+            channelOrArtist = epObj.optFirstString("channel", "channelTitle", "channel_title", "artist", "author"),
+            playlistPosition = playlistPosition,
+            isAvailable = isAvailable,
+            unavailableReason = epObj.optFirstString("unavailableReason", "unavailable_reason"),
+            isYouTubeMusic = isYtMusic
         )
     }
 
@@ -1067,6 +1301,8 @@ class JsonPlaylistParser(
     private fun resolveFormat(hint: String?, url: String): StreamFormat {
         val normalized = hint?.trim()?.lowercase(Locale.ROOT).orEmpty()
         return when {
+            normalized.contains("youtube_music") || normalized == "ytm" -> StreamFormat.YOUTUBE_MUSIC
+            normalized.contains("youtube") || normalized == "yt" -> StreamFormat.YOUTUBE
             normalized.contains("m3u8") -> StreamFormat.M3U8
             normalized.contains("hls") || normalized.contains("mpegurl") -> StreamFormat.HLS
             normalized.contains("mkv") || normalized.contains("matroska") -> StreamFormat.MKV

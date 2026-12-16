@@ -1,17 +1,23 @@
 # Testing & Troubleshooting Playbook (v1.51)
 
-This document covers CineStream v1.51's **213-test automated JVM & Robolectric test suite (29 suites)**, how to read every indicator in **Stats for Nerds**, and actionable troubleshooting playbooks.
+This document covers CineStream v1.51's **233-test automated JVM & Robolectric test suite (31 suites)**, how to read every indicator in **Stats for Nerds**, and actionable troubleshooting playbooks.
 
 ---
 
-## 1. Automated Test Suite (213 Tests Across 29 Suites)
+## 1. Automated Test Suite (233 Tests Across 31 Suites)
 
-CineStream uses **JUnit 4**, **Robolectric (`4.16.1`)**, and **Jetpack Compose UI Test (`createComposeRule`)** so pure engines, HTTP/API flows, Room/DataStore logic, offline downloads, direct signed-CDN & Multi-CDN failover, external audio pipelines, **v1.51 `VideoFreezeWatchdog`** (3s silent freeze, 0.5 fps slideshow choke, callback-masked drop-choke, 6s buffered decoder deadlock, forward keyframe hop, 3-tier HW→FFmpeg escalation, 90s/seek budget forgiveness & manual Unfreeze UI), **v1.49–v1.50 `AutoSyncEngine` / `MkvSyncInspector` / `SpeechVadAudioProcessor` / `AutoSyncAlertPolicy`** (EBML/Matroska FPS drift, PCM VAD speech-to-subtitle cross-correlation, embedded subtitle shifting, persistent ON/OFF toggle & non-sticky 6s banner), **v1.48 `MainActivityLaunchTest`** (API 24/28 Leanback TV/36 cold-launch safety), `SubtitlePlacementEngine`, `VideoResizeEngine`, Netflix-style transport & `AudioQualitySheet`, and Compose UI/TV focus interactions verify rapidly on the JVM without an emulator.
+CineStream uses **JUnit 4**, **Robolectric (`4.16.1`)**, and **Jetpack Compose UI Test (`createComposeRule`)** so pure engines, HTTP/API flows, Room/DataStore logic, offline downloads, direct signed-CDN & Multi-CDN failover, external audio pipelines, **HDR10/Dolby Vision SDR Tone Mapping (`HdrToneMappingEngineTest`)**, **Android TV Multi-Codec & ABR Stability (`TvMultiCodecStabilityTest`)**, **v1.51 `VideoFreezeWatchdog`** (3s silent freeze, 0.5 fps slideshow choke, callback-masked drop-choke, 6s buffered decoder deadlock, forward keyframe hop, 3-tier HW→FFmpeg escalation, 90s/seek budget forgiveness & manual Unfreeze UI), **v1.49–v1.50 `AutoSyncEngine` / `MkvSyncInspector` / `SpeechVadAudioProcessor` / `AutoSyncAlertPolicy`**, **v1.48 `MainActivityLaunchTest`**, `SubtitlePlacementEngine`, `VideoResizeEngine`, Netflix-style transport & `AudioQualitySheet`, and Compose UI/TV focus interactions verify rapidly on the JVM without an emulator.
 
 ### Running Tests
 ```bash
-# Run all 213 unit & Robolectric UI tests across 29 suites
+# Run all 233 unit & Robolectric UI tests across 31 suites
 gradle :app:testDebugUnitTest
+
+# Run HDR10 / Dolby Vision SDR Tone Mapping tests (9 tests)
+gradle :app:testDebugUnitTest --tests "com.example.HdrToneMappingEngineTest"
+
+# Run Android TV Multi-Codec, NextLib HW-first, ABR Cap & Watchdog Stability tests (11 tests)
+gradle :app:testDebugUnitTest --tests "com.example.TvMultiCodecStabilityTest"
 
 # Run v1.51 Video Freeze Watchdog (slideshow, drop-choke, buffered deadlock, 3-tier recovery, forgiveness & UI — 13 tests)
 gradle :app:testDebugUnitTest --tests "com.example.VideoFreezeWatchdogTest"
@@ -84,6 +90,8 @@ gradle :app:testDebugUnitTest --tests "com.example.PrivateDnsAndNordVpnTest"
 | `VideoResizeEngineTest.kt` | 10 | `VideoResizeEngine.resolveSurfaceBackend` auto `SurfaceView` ↔ `TextureView` switching (HW Fit, active modes, zoom `>1.01×`, FFmpeg SW, PiP), `computeTextureTransformSpec` GPU Matrix math across native `2.40:1`, baked `2.39:1`-in-`16:9`, `4:3`, non-square SAR, and `100%–160%` TV zoom, real inflated `player_view_texture.xml` `TextureView` matrix + unclipped `SubtitleView`, `TvResizeControlPanel` mode/zoom/preset/reset UI, legacy `SurfaceView` layout specs, smart TV HUD hint, and `BuildConfig` v1.51. |
 | `SubtitlePlacementOpacityTest.kt` | 8 | `SubtitlePlacementEngine` 9-zone preset anchor/alignment/safe-width math, fine `(X%, Y%)` nudging & `CUSTOM` clamping, independent Text (`20%–100%` + proportional shadow) & Background Box (`0%–100%`) ARGB opacity blending, text/bitmap PGS cue transformation + live preview fallback, auto-flip floating bar & dual-subtitle collision avoidance, `SubtitlePrefsRepository` DataStore persistence round-trip, `SubtitlePositionPanel` UI, `AudioQualitySheet` shortcut, and `BuildConfig` v1.51. |
 | `VideoFreezeWatchdogTest.kt` | 13 | `VideoFreezeWatchdog` 3s silent freeze detection, 0.5 fps stray-frame slideshow detection, callback-masked drop-choke detection, 6s buffered decoder deadlock detector (ignoring low-buffer network stalls), 3-tier recovery escalation (`SOFT_SURFACE_RESYNC` → `HARD_HARDWARE_RESET` → `FALLBACK_TO_SOFTWARE` → `SOFTWARE_HARD_RESET` → `EXHAUSTED` loop guard), false-positive guards, 90s healthy playback & user-seek consecutive budget forgiveness, `computeRecoveryResumePositionMs` VOD/EOF/live forward keyframe nudge math, dual-signal rendered FPS, Stats for Nerds Video Health + Unfreeze pill UI, More Options Unfreeze Video card UI, and `BuildConfig` v1.51. |
+| `TvMultiCodecStabilityTest.kt` | 11 | `EXTENSION_RENDERER_MODE_ON` HW-first ordering (preventing `FfmpegVideoRenderer` `BufferQueueProducer` contention on Amlogic/MediaTek TVs), stabilized TV ABR (`25 s` quality-increase hold, `0.65f` bandwidth fraction, HD panel cap), watchdog non-false-trigger stability during healthy TV playback, clean surface handoff, and `BuildConfig` v1.51. |
+| `HdrToneMappingEngineTest.kt` | 9 | Display HDR capability evaluation (`HDR10`/`HLG`/`Dolby Vision` vs SDR panels), PQ/HLG/BT.2020 color-info classification, Dolby Vision HEVC base-layer + SDR tone-map activation rules, and `HdrToneMapGlEffect` shader policy verification. |
 | `AutoSyncEngineTest.kt` | 7 | `MkvSyncInspector` EBML/Matroska binary parsing (`24.000 vs 23.976 fps` + `25.000 PAL` + track duration mismatch), `SpeechVadAudioProcessor` zero-alloc 50 ms speech-band RMS & passthrough bypass, `AutoSyncEngine` speech-to-subtitle cross-correlation, `AudioSyncMediaSource` embedded `C.TRACK_TYPE_TEXT` subtitle shifting, `AutoSyncAlertPolicy` strict non-sticky banner gating & persistent ON/OFF toggle, and `BuildConfig` v1.51. |
 | `MainActivityLaunchTest.kt` | 4 | Cold-launch safety & async startup drain across API 36 phone, API 28 Android 9 phone/box, API 28 Android 9 Leanback TV with seeded persisted v46 DataStore + Room v4 state, and API 24 minSdk (verifies zero uncaught background thread exceptions or fatal logs). |
 | `DecoderFallbackTest.kt` | 6 | Qualcomm HEVC detection, `.low_latency` exclusion, `SmartMediaCodecSelector` FFmpeg delegation, H.264/lower-res track fallback, `PlayerErrorCard` actions, and `PlayerStatsCard` decoder telemetry. |
@@ -101,7 +109,7 @@ gradle :app:testDebugUnitTest --tests "com.example.PrivateDnsAndNordVpnTest"
 | `FocusHighlightRobolectricTest.kt` | 2 | Android TV `tvFocusHighlight` focus ring and scale behavior. |
 | `ExampleRobolectricTest.kt` | 1 | App name resource verification (`CineStream`). |
 | `ExampleUnitTest.kt` | 1 | Baseline JVM sanity check. |
-| **Total** | **213** | **100% passing on local JVM (`gradle :app:testDebugUnitTest`).** |
+| **Total** | **233** | **100% passing on local JVM (`gradle :app:testDebugUnitTest`).** |
 
 ---
 

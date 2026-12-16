@@ -112,6 +112,7 @@ import com.example.ui.components.formatDuration
 import com.example.ui.components.rememberIsAndroidTv
 import com.example.ui.components.rememberLocalFilePicker
 import com.example.ui.components.tvFocusHighlight
+import com.example.ui.player.YouTubeApiKeyDialog
 import com.example.ui.theme.CinemaAmber
 import com.example.ui.theme.ObsidianCanvas
 import com.example.ui.theme.ObsidianOutline
@@ -169,7 +170,11 @@ fun HomeScreen(
     networkServersCount: Int = 0,
     onOpenWebRemote: () -> Unit = {},
     onOpenLocalNetwork: () -> Unit = {},
-    onOpenDownloads: () -> Unit = {}
+    onOpenDownloads: () -> Unit = {},
+    hasYouTubeApiKey: Boolean = false,
+    onSaveYouTubeApiKey: ((String) -> Unit)? = null,
+    s3ServersCount: Int = 0,
+    onOpenS3Storage: (() -> Unit)? = null
 ) {
     val context = LocalContext.current
     val focusManager = LocalFocusManager.current
@@ -178,6 +183,7 @@ fun HomeScreen(
     val coroutineScope = rememberCoroutineScope()
     var showSubtitleUrlDialog by rememberSaveable { mutableStateOf(false) }
     var showJsonUrlDialog by rememberSaveable { mutableStateOf(false) }
+    var showYouTubeApiKeyDialog by rememberSaveable { mutableStateOf(false) }
 
     val filePicker = rememberLocalFilePicker(
         onVideoPicked = onPickLocalVideo,
@@ -325,7 +331,11 @@ fun HomeScreen(
                                 serversCount = networkServersCount,
                                 onOpenWebRemote = onOpenWebRemote,
                                 onOpenLocalNetwork = onOpenLocalNetwork,
-                                onOpenDownloads = onOpenDownloads
+                                onOpenDownloads = onOpenDownloads,
+                                hasYouTubeApiKey = hasYouTubeApiKey,
+                                onOpenYouTubeApiKey = onSaveYouTubeApiKey?.let { { showYouTubeApiKeyDialog = true } },
+                                s3ServersCount = s3ServersCount,
+                                onOpenS3Storage = onOpenS3Storage
                             )
                         }
                         item(key = "tv_global_search") {
@@ -504,6 +514,10 @@ fun HomeScreen(
                                 onOpenWebRemote = onOpenWebRemote,
                                 onOpenLocalNetwork = onOpenLocalNetwork,
                                 onOpenDownloads = onOpenDownloads,
+                                hasYouTubeApiKey = hasYouTubeApiKey,
+                                onOpenYouTubeApiKey = onSaveYouTubeApiKey?.let { { showYouTubeApiKeyDialog = true } },
+                                s3ServersCount = s3ServersCount,
+                                onOpenS3Storage = onOpenS3Storage,
                                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
                             )
                         }
@@ -676,6 +690,17 @@ fun HomeScreen(
             onConfirm = { url ->
                 onLoadJsonUrl(url)
                 showJsonUrlDialog = false
+            }
+        )
+    }
+
+    if (showYouTubeApiKeyDialog && onSaveYouTubeApiKey != null) {
+        YouTubeApiKeyDialog(
+            hasExistingKey = hasYouTubeApiKey,
+            onDismiss = { showYouTubeApiKeyDialog = false },
+            onSaveKey = { key ->
+                onSaveYouTubeApiKey(key)
+                showYouTubeApiKeyDialog = false
             }
         )
     }

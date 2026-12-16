@@ -18,9 +18,11 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Cloud
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FolderShared
+import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.QrCode2
 import androidx.compose.material.icons.rounded.Search
@@ -64,6 +66,10 @@ fun HomeQuickToolsBar(
     onOpenWebRemote: () -> Unit,
     onOpenLocalNetwork: () -> Unit,
     onOpenDownloads: () -> Unit,
+    hasYouTubeApiKey: Boolean = false,
+    onOpenYouTubeApiKey: (() -> Unit)? = null,
+    s3ServersCount: Int = 0,
+    onOpenS3Storage: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     LazyRow(
@@ -73,6 +79,18 @@ fun HomeQuickToolsBar(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         contentPadding = PaddingValues(horizontal = 2.dp)
     ) {
+        if (onOpenYouTubeApiKey != null) {
+            item {
+                QuickToolPill(
+                    icon = Icons.Rounded.Key,
+                    title = stringResource(R.string.tool_youtube_api_key),
+                    meta = if (hasYouTubeApiKey) "Saved" else "Set",
+                    tint = if (hasYouTubeApiKey) SubtitleEmerald else SignalRose,
+                    testTag = "tool_youtube_api_key_button",
+                    onClick = onOpenYouTubeApiKey
+                )
+            }
+        }
         item {
             QuickToolPill(
                 icon = Icons.Rounded.QrCode2,
@@ -92,6 +110,18 @@ fun HomeQuickToolsBar(
                 testTag = "tool_local_network_button",
                 onClick = onOpenLocalNetwork
             )
+        }
+        if (onOpenS3Storage != null) {
+            item {
+                QuickToolPill(
+                    icon = Icons.Rounded.Cloud,
+                    title = stringResource(R.string.tool_s3_storage),
+                    meta = if (s3ServersCount > 0) "$s3ServersCount" else "Buckets",
+                    tint = CinemaAmber,
+                    testTag = "tool_s3_storage_button",
+                    onClick = onOpenS3Storage
+                )
+            }
         }
         if (!isTvDevice) {
             item {

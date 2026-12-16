@@ -87,12 +87,13 @@
     <string name="section_my_watchlist">Watchlist</string>
     <string name="global_search_placeholder">Search catalog, channels, history…</string>
     <string name="downloads_sheet_title">Downloads</string>
-    <string name="local_network_title">WebDAV &amp; Media Servers</string>
+    <string name="local_network_title">NAS, WebDAV &amp; S3 Cloud</string>
     <string name="epg_guide_title">TV Guide (EPG)</string>
     <string name="dual_subtitles_title">Secondary Subtitle</string>
     <string name="cd_web_remote">Open TV Web Remote and Wi-Fi Sync</string>
     <string name="cd_downloads">Open offline downloads</string>
-    <string name="cd_local_network">Browse WebDAV accounts and Jellyfin media servers</string>
+    <string name="cd_local_network">Browse WebDAV, NAS, Jellyfin, and S3 object storage</string>
+    <string name="cd_s3_storage">Browse S3 buckets including Tigris, Cloudflare R2, Impossible Cloud, and Wasabi</string>
     <string name="cd_favorite_toggle">Add or remove from Watchlist</string>
     <string name="cd_channel_prev">Previous M3U channel</string>
     <string name="cd_channel_next">Next M3U channel</string>
@@ -102,7 +103,7 @@
     <string name="offline_downloads_title">Downloads</string>
     <string name="offline_downloads_empty">No saved videos. Tap Download in the player to watch offline.</string>
     <string name="cd_offline_downloads">Offline downloads</string>
-    <string name="local_network_subtitle">Connect multiple WebDAV accounts (TorBox, NAS) &amp; Jellyfin.</string>
+    <string name="local_network_subtitle">Connect S3 buckets (Tigris, R2, Wasabi, Impossible Cloud), WebDAV (TorBox, NAS) &amp; Jellyfin.</string>
     <string name="up_next_play_now">Play Now</string>
     <string name="up_next_cancel">Cancel</string>
     <string name="unfreeze_video_title">Unfreeze / Reset Video</string>
@@ -112,7 +113,9 @@
     <string name="hold_2x_badge">2.0× Speed</string>
     <string name="tool_web_remote">Web Remote</string>
     <string name="tool_local_network">WebDAV · NAS</string>
+    <string name="tool_s3_storage">Cloud S3</string>
     <string name="tool_offline_downloads">Downloads</string>
+    <string name="tool_youtube_api_key">YouTube Key</string>
     <string name="cd_refresh_webdav_folder">Refresh current WebDAV folder</string>
     <string name="cd_global_search">Global search</string>
     <string name="my_watchlist_title">Watchlist</string>

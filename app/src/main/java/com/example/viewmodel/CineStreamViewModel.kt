@@ -12,10 +12,13 @@ import com.example.data.MediaHistoryRepository
 import com.example.data.SubtitlePrefsRepository
 import com.example.model.AspectRatioMode
 import com.example.model.CollectionMovie
+import com.example.model.EpisodeSortOrder
 import com.example.model.ExternalAudioTrack
 import com.example.model.ExternalSubtitle
 import com.example.model.JsonPlaylistItem
 import com.example.model.M3uEntry
+import com.example.model.MediaContentType
+import com.example.model.ParsedYouTubeUrl
 import com.example.model.SampleStream
 import com.example.model.SampleStreamsCatalog
 import com.example.model.SeriesEpisode
@@ -82,9 +85,14 @@ import com.example.player.DownloadQualityOption
 import com.example.player.LocalNetworkClient
 import com.example.player.NetworkBrowserItem
 import com.example.player.OfflineDownloadManager
+import com.example.player.S3Client
 import com.example.player.SecondarySubtitleEngine
 import com.example.player.SecondarySubtitleTrack
 import com.example.player.XmltvEpgParser
+import com.example.player.YouTubeFetchResult
+import com.example.player.YouTubeMetadataClient
+import com.example.player.YouTubePlaybackQueueEngine
+import com.example.player.YouTubeUrlParser
 import com.example.remote.LocalWebRemoteServer
 import com.example.remote.RemotePushAction
 import com.example.remote.RemotePushCommand
@@ -131,8 +139,16 @@ data class ActiveMediaSession(
     val episodeId: String? = null,
     val episodeCodeLabel: String? = null,
     val posterUrl: String? = null,
-    val playlistId: String? = null
-)
+    val playlistId: String? = null,
+    val youtubeVideoId: String? = null,
+    val isYouTubeMusic: Boolean = false,
+    val channelOrArtist: String? = null,
+    val startPositionMs: Long = 0L,
+    val sessionGeneration: Long = 0L
+) {
+    val isYouTube: Boolean
+        get() = !youtubeVideoId.isNullOrBlank() || format.isYouTubeFormat
+}
 
 data class CineStreamUiState(
     val urlInput: String = "",
@@ -146,6 +162,7 @@ data class CineStreamUiState(
     val m3uEntries: List<M3uEntry> = emptyList(),
     val activeM3uEntryId: String? = null,
     val activeSession: ActiveMediaSession? = null,
+    val pendingYouTubeImportChoice: ParsedYouTubeUrl? = null,
     val toastMessage: String? = null
 )
 
@@ -181,6 +198,26 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
     private val m3uParser = M3uPlaylistParser(application, playerManager.okHttpClient)
     private val jsonParser = JsonPlaylistParser(application, playerManager.okHttpClient)
     private val imdbClient = ImdbMetadataClient(playerManager.okHttpClient)
+    @Volatile
+    private var runtimeYouTubeApiKey: String = ""
+    private val _hasYouTubeApiKey = MutableStateFlow(
+        YouTubeMetadataClient.isUsableApiKey(YouTubeMetadataClient.resolveConfiguredApiKey())
+    )
+    val hasYouTubeApiKey: StateFlow<Boolean> = _hasYouTubeApiKey.asStateFlow()
+    private val youtubeClient = YouTubeMetadataClient(
+        okHttpClient = playerManager.okHttpClient,
+        apiKeyProvider = {
+            runtimeYouTubeApiKey.takeIf { YouTubeMetadataClient.isUsableApiKey(it) }
+                ?: YouTubeMetadataClient.resolveConfiguredApiKey()
+        }
+    )
+    private val youtubeCompletionGuard = YouTubePlaybackQueueEngine.CompletionGuard()
+    private val failedYouTubeEpisodeIds = mutableSetOf<String>()
+    private var youtubeSessionGeneration: Long = 0L
+    private val _youtubePlaybackState = MutableStateFlow(PlayerPlaybackState())
+    val youtubePlaybackState: StateFlow<PlayerPlaybackState> = _youtubePlaybackState.asStateFlow()
+    private val _youtubeProgressState = MutableStateFlow(PlaybackProgressState())
+    val youtubeProgressState: StateFlow<PlaybackProgressState> = _youtubeProgressState.asStateFlow()
     private val nordVpnClient = NordVpnApiClient()
     private val nordLynxController = NordLynxTunnelController(application)
     private val smartVpnFailover = SmartVpnFailoverCoordinator()
@@ -448,6 +485,13 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
                 playerManager.syncNetworkStats()
             }
         }
+        viewModelScope.launch {
+            prefsRepo.youtubeApiKey.collect { storedKey ->
+                runtimeYouTubeApiKey = storedKey
+                _hasYouTubeApiKey.value = YouTubeMetadataClient.isUsableApiKey(storedKey) ||
+                    YouTubeMetadataClient.isUsableApiKey(YouTubeMetadataClient.resolveConfiguredApiKey())
+            }
+        }
         playerManager.onVideoFreezeRecovery = { _, message ->
             _uiState.update { it.copy(toastMessage = message) }
             if (statsForNerdsEnabled.value) {
@@ -703,6 +747,26 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
         val subtitle = _uiState.value.stagedSubtitle
 
         viewModelScope.launch {
+            val parsedYouTube = YouTubeUrlParser.parse(raw)
+            if (parsedYouTube != null) {
+                when {
+                    parsedYouTube.isCombinedVideoAndPlaylist -> {
+                        _uiState.update {
+                            it.copy(
+                                inputError = null,
+                                pendingYouTubeImportChoice = parsedYouTube
+                            )
+                        }
+                    }
+                    parsedYouTube.isPlaylistOnly -> {
+                        importYouTubePlaylistUrl(parsedYouTube)
+                    }
+                    else -> {
+                        playParsedYouTubeVideo(parsedYouTube)
+                    }
+                }
+                return@launch
+            }
             if (chosenFormat == StreamFormat.AUTO && MediaFormatDetector.shouldInspectAsJson(raw)) {
                 loadJsonPlaylistFromUrl(raw, openSheetOnSuccess = true, silentOnError = false)
                 return@launch
@@ -853,10 +917,23 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
         selectLoadedPlaylist: Boolean = true
     ) {
         val trimmed = url.trim()
+        val parsedYouTube = YouTubeUrlParser.parse(trimmed)
+        if (parsedYouTube != null) {
+            if (parsedYouTube.hasPlaylist) {
+                viewModelScope.launch {
+                    importYouTubePlaylistUrl(parsedYouTube)
+                }
+            } else {
+                viewModelScope.launch {
+                    playParsedYouTubeVideo(parsedYouTube)
+                }
+            }
+            return
+        }
         if (!trimmed.startsWith("http://", ignoreCase = true) &&
             !trimmed.startsWith("https://", ignoreCase = true)
         ) {
-            _uiState.update { it.copy(toastMessage = "Enter a valid http:// or https:// JSON playlist URL") }
+            _uiState.update { it.copy(toastMessage = "Enter a valid http:// or https:// JSON or YouTube playlist URL") }
             return
         }
 
@@ -907,6 +984,7 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
                     }
                     prewarmFirstItemOrigin(updatedState.items.ifEmpty { updatedState.allItems })
                     startJsonImdbEnrichment(updatedState.allItems)
+                    hydratePendingYouTubePlaylists(updatedState.allItems)
                 }
                 is JsonPlaylistLoadResult.Error -> {
                     _jsonPlaylistState.update {
@@ -996,6 +1074,7 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
             }
             prewarmFirstItemOrigin(latestState.allItems)
             startJsonImdbEnrichment(latestState.allItems)
+            hydratePendingYouTubePlaylists(latestState.allItems)
         } else if (!silentOnError && !firstError.isNullOrBlank()) {
             _uiState.update { it.copy(toastMessage = firstError) }
         }
@@ -1037,6 +1116,7 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
                     _navEvents.tryEmit(CineNavigationEvent.OpenJsonSheet)
                     prewarmFirstItemOrigin(updatedState.items.ifEmpty { updatedState.allItems })
                     startJsonImdbEnrichment(updatedState.allItems)
+                    hydratePendingYouTubePlaylists(updatedState.allItems)
                 }
                 is JsonPlaylistLoadResult.Error -> {
                     _jsonPlaylistState.update { it.copy(isLoading = false, errorMessage = result.message) }
@@ -1148,13 +1228,22 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
                     selectedCollectionForSheet = null
                 )
             }
-            val firstEp = item.seasons.firstOrNull()?.episodes?.firstOrNull()
-            if (firstEp != null) {
-                StreamingNetworkEngine.prewarmMediaManifest(
-                    mediaUrl = firstEp.url,
-                    okHttpClient = playerManager.okHttpClient,
-                    headers = firstEp.headers
-                )
+            if (item.isYouTubePlaylist && !item.isRemotePlaylistLoading) {
+                val plId = item.youtubePlaylistId
+                val needsInitialOrStaleSync = item.totalEpisodes == 0 ||
+                    (plId != null && !youtubeClient.isPlaylistCacheFresh(plId, item.isYouTubeMusic))
+                if (needsInitialOrStaleSync) {
+                    hydrateYouTubePlaylistItem(item, forceRefresh = false)
+                }
+            } else if (!item.isYouTube) {
+                val firstEp = item.seasons.firstOrNull()?.episodes?.firstOrNull()
+                if (firstEp != null) {
+                    StreamingNetworkEngine.prewarmMediaManifest(
+                        mediaUrl = firstEp.url,
+                        okHttpClient = playerManager.okHttpClient,
+                        headers = firstEp.headers
+                    )
+                }
             }
             return
         }
@@ -1201,7 +1290,10 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
                 mirrors = item.mirrors,
                 headers = item.headers,
                 posterUrl = item.imageUrl,
-                playlistId = _jsonPlaylistState.value.selectedPlaylistId
+                playlistId = _jsonPlaylistState.value.selectedPlaylistId,
+                youtubeVideoId = item.youtubeVideoId ?: YouTubeUrlParser.parse(item.url)?.videoId,
+                isYouTubeMusic = item.isYouTubeMusic || effectiveFormat == StreamFormat.YOUTUBE_MUSIC,
+                channelOrArtist = item.channelOrArtist
             )
         }
     }
@@ -1333,7 +1425,17 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun playSeriesEpisode(series: JsonPlaylistItem, episode: SeriesEpisode) {
+        if (!episode.isAvailable) {
+            _uiState.update {
+                it.copy(toastMessage = episode.unavailableReason ?: "This video is unavailable on YouTube.")
+            }
+            return
+        }
         viewModelScope.launch {
+            if (_uiState.value.activeSession?.seriesItemId != series.id) {
+                failedYouTubeEpisodeIds.clear()
+            }
+            failedYouTubeEpisodeIds.remove(episode.id)
             _jsonPlaylistState.update {
                 it.copy(
                     activeItemId = series.id,
@@ -1354,15 +1456,21 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
                     }
                 )
             }
-            val audioBundle = PlaylistAudioResolver.resolve(
-                specs = episode.externalAudios,
-                okHttpClient = playerManager.okHttpClient,
-                headers = episode.headers
-            )
             val effectiveFormat = if (episode.format == StreamFormat.AUTO) {
                 MediaFormatDetector.detectFormat(episode.url)
             } else {
                 episode.format
+            }
+            val resolvedYtVideoId = episode.youtubeVideoId ?: YouTubeUrlParser.parse(episode.url)?.videoId
+            val isYtEp = !resolvedYtVideoId.isNullOrBlank() || effectiveFormat.isYouTubeFormat
+            val audioBundle = if (isYtEp) {
+                null
+            } else {
+                PlaylistAudioResolver.resolve(
+                    specs = episode.externalAudios,
+                    okHttpClient = playerManager.okHttpClient,
+                    headers = episode.headers
+                )
             }
             startPlayback(
                 title = "${series.title} · ${episode.codeLabel} — ${episode.title}",
@@ -1370,9 +1478,9 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
                 format = effectiveFormat,
                 isLocalFile = episode.url.startsWith("content://") || episode.url.startsWith("file://"),
                 initialSubtitles = subs,
-                initialExternalAudios = audioBundle.tracks,
-                autoSelectAudioId = audioBundle.autoSelectAudioId,
-                initialAudioDelayMs = audioBundle.initialDelayMs,
+                initialExternalAudios = audioBundle?.tracks.orEmpty(),
+                autoSelectAudioId = audioBundle?.autoSelectAudioId,
+                initialAudioDelayMs = audioBundle?.initialDelayMs,
                 mirrors = episode.mirrors,
                 headers = episode.headers,
                 seriesItemId = series.id,
@@ -1381,22 +1489,27 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
                 episodeNumber = episode.episodeNumber,
                 episodeId = episode.id,
                 episodeCodeLabel = episode.codeLabel,
-                posterUrl = series.imageUrl,
-                playlistId = _jsonPlaylistState.value.selectedPlaylistId
+                posterUrl = episode.imageUrl ?: series.imageUrl,
+                playlistId = _jsonPlaylistState.value.selectedPlaylistId,
+                youtubeVideoId = resolvedYtVideoId,
+                isYouTubeMusic = episode.isYouTubeMusic || series.isYouTubeMusic || effectiveFormat == StreamFormat.YOUTUBE_MUSIC,
+                channelOrArtist = episode.channelOrArtist ?: series.channelOrArtist
             )
-            val nextEp = series.findNextEpisode(episode.id)
-            if (nextEp != null) {
-                StreamingNetworkEngine.prewarmMediaManifest(
-                    mediaUrl = nextEp.url,
-                    okHttpClient = playerManager.okHttpClient,
-                    headers = nextEp.headers
-                )
-                nextEp.externalAudios.firstOrNull()?.url?.let { extUrl ->
+            if (!isYtEp) {
+                val nextEp = series.findNextEpisode(episode.id, series.sortOrder, failedYouTubeEpisodeIds)
+                if (nextEp != null && !nextEp.isYouTube) {
                     StreamingNetworkEngine.prewarmMediaManifest(
-                        mediaUrl = extUrl,
+                        mediaUrl = nextEp.url,
                         okHttpClient = playerManager.okHttpClient,
                         headers = nextEp.headers
                     )
+                    nextEp.externalAudios.firstOrNull()?.url?.let { extUrl ->
+                        StreamingNetworkEngine.prewarmMediaManifest(
+                            mediaUrl = extUrl,
+                            okHttpClient = playerManager.okHttpClient,
+                            headers = nextEp.headers
+                        )
+                    }
                 }
             }
         }
@@ -1423,7 +1536,11 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
             playCollectionMovie(container, prevMovie)
             return
         }
-        val prevEp = container.findPreviousEpisode(session.episodeId) ?: return
+        val prevEp = container.findPreviousEpisode(
+            currentEpisodeId = session.episodeId,
+            overrideSortOrder = container.sortOrder,
+            skippedOrFailedIds = failedYouTubeEpisodeIds
+        ) ?: return
         _uiState.update {
             it.copy(toastMessage = "Playing ${prevEp.codeLabel} — ${prevEp.title}")
         }
@@ -1452,7 +1569,11 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
             playCollectionMovie(container, nextMovie)
             return
         }
-        val nextEp = container.findNextEpisode(session.episodeId) ?: return
+        val nextEp = container.findNextEpisode(
+            currentEpisodeId = session.episodeId,
+            overrideSortOrder = container.sortOrder,
+            skippedOrFailedIds = failedYouTubeEpisodeIds
+        ) ?: return
         _uiState.update {
             it.copy(
                 toastMessage = if (autoTriggered) {
@@ -1463,6 +1584,313 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
             )
         }
         playSeriesEpisode(container, nextEp)
+    }
+
+    // ==================== V1.52: YOUTUBE & YOUTUBE MUSIC SUPPORT ====================
+
+    fun dismissPendingYouTubeImportChoice() {
+        _uiState.update { it.copy(pendingYouTubeImportChoice = null) }
+    }
+
+    fun resolvePendingYouTubeImportChoice(importAsPlaylist: Boolean) {
+        val pending = _uiState.value.pendingYouTubeImportChoice ?: return
+        _uiState.update { it.copy(pendingYouTubeImportChoice = null) }
+        viewModelScope.launch {
+            if (importAsPlaylist && pending.hasPlaylist) {
+                importYouTubePlaylistUrl(pending)
+            } else {
+                playParsedYouTubeVideo(pending)
+            }
+        }
+    }
+
+    private suspend fun playParsedYouTubeVideo(parsed: ParsedYouTubeUrl) {
+        val videoId = parsed.videoId ?: return
+        val canonicalUrl = YouTubeUrlParser.buildCanonicalWatchUrl(videoId, parsed.isYouTubeMusic)
+        _uiState.update { it.copy(isParsingPlaylist = true, inputError = null) }
+        val fetched = youtubeClient.fetchVideoMetadata(videoId, parsed.isYouTubeMusic)
+        _uiState.update { it.copy(isParsingPlaylist = false) }
+        val meta = (fetched as? YouTubeFetchResult.Success)?.data
+        if (meta != null && !meta.isAvailable) {
+            _uiState.update {
+                it.copy(toastMessage = meta.unavailableReason ?: "This YouTube video is unavailable.")
+            }
+            return
+        }
+        startPlayback(
+            title = meta?.title ?: MediaFormatDetector.inferTitle(canonicalUrl),
+            sourceUri = canonicalUrl,
+            format = parsed.streamFormat,
+            isLocalFile = false,
+            initialSubtitles = emptyList(),
+            posterUrl = meta?.thumbnailUrl ?: YouTubeUrlParser.buildThumbnailUrl(videoId),
+            youtubeVideoId = videoId,
+            isYouTubeMusic = parsed.isYouTubeMusic,
+            channelOrArtist = meta?.channelOrArtist
+        )
+    }
+
+    private suspend fun importYouTubePlaylistUrl(parsed: ParsedYouTubeUrl) {
+        val playlistId = parsed.playlistId ?: return
+        val itemId = YouTubeMetadataClient.buildPlaylistItemId(playlistId, parsed.isYouTubeMusic)
+        val existingItem = _jsonPlaylistState.value.allItems.firstOrNull {
+            it.id == itemId || (it.youtubePlaylistId == playlistId && it.isYouTubeMusic == parsed.isYouTubeMusic)
+        }
+        if (existingItem != null && existingItem.totalEpisodes > 0) {
+            _jsonPlaylistState.update {
+                it.copy(
+                    selectedSeriesForSheet = existingItem,
+                    selectedCollectionForSheet = null
+                )
+            }
+            _uiState.update {
+                it.copy(toastMessage = "Opened existing playlist: ${existingItem.title}")
+            }
+            return
+        }
+
+        val placeholder = JsonPlaylistItem(
+            id = itemId,
+            title = if (parsed.isYouTubeMusic) "YouTube Music Playlist" else "YouTube Playlist",
+            url = YouTubeUrlParser.buildCanonicalPlaylistUrl(playlistId, parsed.isYouTubeMusic),
+            groupTitle = if (parsed.isYouTubeMusic) "YouTube Music" else "YouTube Playlists",
+            format = parsed.streamFormat,
+            contentType = MediaContentType.SERIES,
+            youtubePlaylistId = playlistId,
+            isYouTubeMusic = parsed.isYouTubeMusic,
+            isRemotePlaylistLoading = true
+        )
+        upsertYouTubeCatalogItem(placeholder, openSeriesSheet = true)
+        hydrateYouTubePlaylistItem(placeholder, forceRefresh = false)
+    }
+
+    private fun upsertYouTubeCatalogItem(item: JsonPlaylistItem, openSeriesSheet: Boolean) {
+        val catalogId = "youtube_imported_catalog"
+        _jsonPlaylistState.update { current ->
+            val existingPlaylist = current.playlists.firstOrNull { it.id == catalogId }
+            val mergedItems = if (existingPlaylist != null) {
+                val filtered = existingPlaylist.items.filterNot {
+                    it.id == item.id ||
+                        (!it.youtubePlaylistId.isNullOrBlank() &&
+                            it.youtubePlaylistId == item.youtubePlaylistId &&
+                            it.isYouTubeMusic == item.isYouTubeMusic)
+                }
+                listOf(item) + filtered
+            } else {
+                listOf(item)
+            }
+            val loaded = LoadedJsonPlaylist(
+                id = catalogId,
+                label = "YouTube & Music",
+                sourceUrl = "youtube://imported",
+                isLocal = true,
+                items = mergedItems
+            )
+            val updated = MultiJsonPlaylistReducer.upsertPlaylist(
+                state = current,
+                playlist = loaded,
+                selectPlaylist = false
+            )
+            if (openSeriesSheet) {
+                updated.copy(
+                    selectedSeriesForSheet = item,
+                    selectedCollectionForSheet = null
+                )
+            } else {
+                updated
+            }
+        }
+    }
+
+    private fun hydratePendingYouTubePlaylists(items: List<JsonPlaylistItem>) {
+        val pending = items.filter { it.isYouTubePlaylist && it.totalEpisodes == 0 && !it.isRemotePlaylistLoading }
+        if (pending.isEmpty()) return
+        viewModelScope.launch {
+            for (item in pending) {
+                hydrateYouTubePlaylistItem(item, forceRefresh = false)
+            }
+        }
+    }
+
+    fun refreshYouTubePlaylistItem(item: JsonPlaylistItem) {
+        hydrateYouTubePlaylistItem(item, forceRefresh = true)
+    }
+
+    fun saveYouTubeApiKey(rawKey: String) {
+        val clean = rawKey.trim()
+        viewModelScope.launch {
+            prefsRepo.updateYouTubeApiKey(clean)
+            runtimeYouTubeApiKey = clean
+            _hasYouTubeApiKey.value = YouTubeMetadataClient.isUsableApiKey(clean) ||
+                YouTubeMetadataClient.isUsableApiKey(YouTubeMetadataClient.resolveConfiguredApiKey())
+            youtubeClient.clearCache()
+            val statusMsg = if (clean.isBlank()) {
+                "YouTube API key cleared (using public RSS feed)"
+            } else {
+                "YouTube API key saved — refreshing playlists…"
+            }
+            _uiState.update { it.copy(toastMessage = statusMsg) }
+            val activeSheetSeries = _jsonPlaylistState.value.selectedSeriesForSheet
+            val allYtPlaylists = _jsonPlaylistState.value.allItems.filter { it.isYouTubePlaylist }
+            val orderedTargets = buildList {
+                if (activeSheetSeries != null && activeSheetSeries.isYouTubePlaylist) {
+                    add(activeSheetSeries)
+                }
+                allYtPlaylists.forEach { pl ->
+                    if (none { it.id == pl.id }) add(pl)
+                }
+            }
+            orderedTargets.forEach { hydrateYouTubePlaylistItem(it, forceRefresh = true) }
+        }
+    }
+
+    fun hydrateYouTubePlaylistItem(item: JsonPlaylistItem, forceRefresh: Boolean = false) {
+        val playlistId = item.youtubePlaylistId ?: return
+        updateSeriesItemEverywhere(item.id) {
+            it.copy(isRemotePlaylistLoading = true, remotePlaylistError = null)
+        }
+        viewModelScope.launch {
+            when (val result = youtubeClient.fetchPlaylist(
+                playlistId = playlistId,
+                isYouTubeMusic = item.isYouTubeMusic,
+                preferredTitle = item.title,
+                forceRefresh = forceRefresh
+            )) {
+                is YouTubeFetchResult.Success -> {
+                    val latestExisting = _jsonPlaylistState.value.allItems.firstOrNull { it.id == item.id } ?: item
+                    val merged = youtubeClient.mergeHydratedPlaylist(latestExisting, result.data)
+                    updateSeriesItemEverywhere(item.id) { merged }
+                    _uiState.update {
+                        it.copy(
+                            toastMessage = "Loaded ${merged.totalEpisodes} items from ${merged.title}"
+                        )
+                    }
+                }
+                is YouTubeFetchResult.Error -> {
+                    updateSeriesItemEverywhere(item.id) {
+                        it.copy(
+                            isRemotePlaylistLoading = false,
+                            remotePlaylistError = result.message
+                        )
+                    }
+                    _uiState.update { it.copy(toastMessage = result.message) }
+                }
+            }
+        }
+    }
+
+    fun setSeriesSortOrder(seriesId: String, sortOrder: EpisodeSortOrder) {
+        updateSeriesItemEverywhere(seriesId) { it.copy(sortOrder = sortOrder) }
+        _uiState.update {
+            it.copy(toastMessage = "Sorted by ${sortOrder.label}")
+        }
+    }
+
+    private fun updateSeriesItemEverywhere(
+        seriesId: String,
+        transform: (JsonPlaylistItem) -> JsonPlaylistItem
+    ) {
+        _jsonPlaylistState.update { current ->
+            val updatedPlaylists = current.playlists.map { pl ->
+                val hasMatch = pl.items.any { it.id == seriesId }
+                if (hasMatch) {
+                    pl.copy(items = pl.items.map { if (it.id == seriesId) transform(it) else it })
+                } else {
+                    pl
+                }
+            }
+            val updatedItems = current.items.map { if (it.id == seriesId) transform(it) else it }
+            val updatedSelectedSeries = current.selectedSeriesForSheet?.let { sel ->
+                if (sel.id == seriesId) transform(sel) else sel
+            }
+            current.copy(
+                playlists = updatedPlaylists,
+                items = updatedItems,
+                selectedSeriesForSheet = updatedSelectedSeries
+            )
+        }
+    }
+
+    fun onYouTubePlaybackUpdate(
+        isPlaying: Boolean,
+        isBuffering: Boolean,
+        positionMs: Long,
+        durationMs: Long
+    ) {
+        val currentState = _youtubePlaybackState.value
+        _youtubePlaybackState.value = currentState.copy(
+            isPlaying = isPlaying,
+            isBuffering = isBuffering,
+            errorMessage = null
+        )
+        if (positionMs >= 0L || durationMs > 0L) {
+            val prev = _youtubeProgressState.value
+            val nextPos = if (positionMs >= 0L) positionMs else prev.currentPositionMs
+            val nextDur = if (durationMs > 0L) durationMs else prev.durationMs
+            _youtubeProgressState.value = prev.copy(
+                currentPositionMs = nextPos,
+                durationMs = nextDur,
+                bufferedPositionMs = nextPos
+            )
+        }
+    }
+
+    fun onYouTubePlaybackEnded(videoId: String, generation: Long) {
+        val session = _uiState.value.activeSession ?: return
+        if (!session.isYouTube) return
+        val dedupeKey = "${session.seriesItemId.orEmpty()}:${session.episodeId.orEmpty()}:$videoId"
+        if (!youtubeCompletionGuard.tryConsume(dedupeKey, generation)) return
+
+        persistCurrentPosition()
+        val seriesId = session.seriesItemId
+        if (seriesId.isNullOrBlank()) return
+        val container = _jsonPlaylistState.value.allItems.firstOrNull { it.id == seriesId } ?: return
+        val nextEp = container.findNextEpisode(
+            currentEpisodeId = session.episodeId,
+            overrideSortOrder = container.sortOrder,
+            skippedOrFailedIds = failedYouTubeEpisodeIds
+        )
+        if (nextEp != null) {
+            _uiState.update {
+                it.copy(toastMessage = "Up Next: ${nextEp.codeLabel} — ${nextEp.title}")
+            }
+            playSeriesEpisode(container, nextEp)
+        } else {
+            _youtubePlaybackState.update { it.copy(isPlaying = false, isBuffering = false) }
+            _uiState.update { it.copy(toastMessage = "Reached end of ${container.title}") }
+        }
+    }
+
+    fun onYouTubePlaybackError(
+        videoId: String,
+        errorCode: Int,
+        message: String,
+        isUnplayableOrRestricted: Boolean
+    ) {
+        val session = _uiState.value.activeSession ?: return
+        if (!session.isYouTube) return
+        val seriesId = session.seriesItemId
+        val episodeId = session.episodeId
+        if (isUnplayableOrRestricted && !seriesId.isNullOrBlank() && !episodeId.isNullOrBlank()) {
+            failedYouTubeEpisodeIds.add(episodeId)
+            val container = _jsonPlaylistState.value.allItems.firstOrNull { it.id == seriesId }
+            val nextEp = container?.findNextEpisode(
+                currentEpisodeId = episodeId,
+                overrideSortOrder = container.sortOrder,
+                skippedOrFailedIds = failedYouTubeEpisodeIds
+            )
+            if (container != null && nextEp != null) {
+                _uiState.update {
+                    it.copy(toastMessage = "Skipped unavailable video → ${nextEp.title}")
+                }
+                playSeriesEpisode(container, nextEp)
+                return
+            }
+        }
+        _youtubePlaybackState.update {
+            it.copy(isPlaying = false, isBuffering = false, errorMessage = message)
+        }
+        _uiState.update { it.copy(toastMessage = message) }
     }
 
     fun switchToNextCdnMirror() {
@@ -2138,7 +2566,9 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
         jsonEnrichJob?.cancel()
         jsonEnrichJob = viewModelScope.launch {
             val needsEnrichment = initialItems.filter { item ->
-                if (item.isCollection) {
+                if (item.isYouTube) {
+                    false
+                } else if (item.isCollection) {
                     item.imageUrl.isNullOrBlank() ||
                         item.imdbRating.isNullOrBlank() ||
                         item.collectionMovies.any { m ->
@@ -2411,9 +2841,24 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
         episodeId: String? = null,
         episodeCodeLabel: String? = null,
         posterUrl: String? = null,
-        playlistId: String? = null
+        playlistId: String? = null,
+        youtubeVideoId: String? = null,
+        isYouTubeMusic: Boolean = false,
+        channelOrArtist: String? = null
     ) {
-        smartVpnFailover.onNewMediaSession(sourceUri)
+        val parsedYt = YouTubeUrlParser.parse(sourceUri)
+        val resolvedYtVideoId = youtubeVideoId ?: parsedYt?.videoId
+        val isYouTube = !resolvedYtVideoId.isNullOrBlank() || format.isYouTubeFormat
+        val effectiveFormat = when {
+            isYouTube && (isYouTubeMusic || parsedYt?.isYouTubeMusic == true || format == StreamFormat.YOUTUBE_MUSIC) ->
+                StreamFormat.YOUTUBE_MUSIC
+            isYouTube -> StreamFormat.YOUTUBE
+            else -> format
+        }
+
+        if (!isYouTube) {
+            smartVpnFailover.onNewMediaSession(sourceUri)
+        }
         val existingRecord = historyRepo.getBySourceUri(sourceUri)
         val mergedSubs = initialSubtitles.ifEmpty {
             val savedUri = existingRecord?.subtitleUri
@@ -2455,13 +2900,20 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
             initialAudioDelayMs ?: 0L
         }
         val restoredAudioDelay = AudioDelayMath.clampDelayMs(effectiveInitialAudioDelay)
-        playerManager.setAudioDelayMs(restoredAudioDelay, realignPlayback = false)
-        playerManager.setEmbeddedSubtitleDelayMs(restoredSubOffset, realignPlayback = false)
+        if (!isYouTube) {
+            playerManager.setAudioDelayMs(restoredAudioDelay, realignPlayback = false)
+            playerManager.setEmbeddedSubtitleDelayMs(restoredSubOffset, realignPlayback = false)
+        } else {
+            youtubeSessionGeneration++
+            playerManager.stopAndTrimBuffers()
+            _youtubePlaybackState.value = PlayerPlaybackState(isBuffering = true)
+            _youtubeProgressState.value = PlaybackProgressState(currentPositionMs = startPos)
+        }
 
         val session = ActiveMediaSession(
             title = title,
             sourceUri = sourceUri,
-            format = format,
+            format = effectiveFormat,
             isLocalFile = isLocalFile,
             externalSubtitles = mergedSubs,
             externalAudios = initialExternalAudios,
@@ -2478,10 +2930,15 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
                 episodeNumber ?: existingRecord?.episodeNumber
             ),
             posterUrl = posterUrl ?: existingRecord?.posterUrl,
-            playlistId = playlistId ?: existingRecord?.playlistId
+            playlistId = playlistId ?: existingRecord?.playlistId,
+            youtubeVideoId = resolvedYtVideoId,
+            isYouTubeMusic = isYouTubeMusic || effectiveFormat == StreamFormat.YOUTUBE_MUSIC,
+            channelOrArtist = channelOrArtist,
+            startPositionMs = startPos,
+            sessionGeneration = youtubeSessionGeneration
         )
 
-        val autoLoadedAudioToast = if (initialExternalAudios.isNotEmpty()) {
+        val autoLoadedAudioToast = if (!isYouTube && initialExternalAudios.isNotEmpty()) {
             val activeLabel = initialExternalAudios.firstOrNull { it.id == autoSelectAudioId }?.label
                 ?: initialExternalAudios.first().label
             val sourceTag = if (isLocalFile) "offline" else "playlist"
@@ -2506,28 +2963,30 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
         _chapters.value = emptyList()
         _secondarySubtitleState.update { it.copy(currentText = null) }
 
-        val resolvedPairs = mergedSubs.map { sub ->
-            sub to subtitleHelper.resolvePlayableSubtitleUri(sub, restoredSubOffset)
-        }
+        if (!isYouTube) {
+            val resolvedPairs = mergedSubs.map { sub ->
+                sub to subtitleHelper.resolvePlayableSubtitleUri(sub, restoredSubOffset)
+            }
 
-        playerManager.loadMedia(
-            mediaUri = sourceUri,
-            format = format,
-            externalSubtitles = resolvedPairs,
-            startPositionMs = startPos,
-            autoPlay = true,
-            autoSelectSubtitleId = mergedSubs.lastOrNull()?.id,
-            mirrors = mirrors,
-            headers = headers,
-            externalAudios = initialExternalAudios,
-            autoSelectAudioId = autoSelectAudioId,
-            mediaTitle = title
-        )
+            playerManager.loadMedia(
+                mediaUri = sourceUri,
+                format = effectiveFormat,
+                externalSubtitles = resolvedPairs,
+                startPositionMs = startPos,
+                autoPlay = true,
+                autoSelectSubtitleId = mergedSubs.lastOrNull()?.id,
+                mirrors = mirrors,
+                headers = headers,
+                externalAudios = initialExternalAudios,
+                autoSelectAudioId = autoSelectAudioId,
+                mediaTitle = title
+            )
+        }
 
         historyRepo.recordPlayback(
             title = title,
             sourceUri = sourceUri,
-            format = format,
+            format = effectiveFormat,
             isLocalFile = isLocalFile,
             subtitle = mergedSubs.lastOrNull(),
             seriesId = session.seriesItemId,
@@ -3008,6 +3467,7 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
      */
     fun exitPlayerAndReleaseBuffers() {
         persistCurrentPosition()
+        youtubeCompletionGuard.reset()
         MediaPlaybackService.stop(getApplication())
         playerManager.stopAndTrimBuffers()
     }
@@ -3018,14 +3478,18 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
      */
     fun resumeActiveSession() {
         val session = _uiState.value.activeSession ?: return
-        if (playerManager.hasLoadedMedia()) {
+        if (!session.isYouTube && playerManager.hasLoadedMedia()) {
             playerManager.player.play()
             syncBackgroundAudioNotification()
             _navEvents.tryEmit(CineNavigationEvent.OpenPlayer)
             return
         }
         viewModelScope.launch {
-            val resumeMs = playbackProgressState.value.currentPositionMs.takeIf { it > 0L }
+            val resumeMs = if (session.isYouTube) {
+                _youtubeProgressState.value.currentPositionMs.takeIf { it > 0L }
+            } else {
+                playbackProgressState.value.currentPositionMs.takeIf { it > 0L }
+            }
             startPlayback(
                 title = session.title,
                 sourceUri = session.sourceUri,
@@ -3044,15 +3508,22 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
                 episodeId = session.episodeId,
                 episodeCodeLabel = session.episodeCodeLabel,
                 posterUrl = session.posterUrl,
-                playlistId = session.playlistId
+                playlistId = session.playlistId,
+                youtubeVideoId = session.youtubeVideoId,
+                isYouTubeMusic = session.isYouTubeMusic,
+                channelOrArtist = session.channelOrArtist
             )
         }
     }
 
     fun persistCurrentPosition() {
         val session = _uiState.value.activeSession ?: return
-        playerManager.syncPlaybackProgress()
-        val progress = playbackProgressState.value
+        val progress = if (session.isYouTube) {
+            _youtubeProgressState.value
+        } else {
+            playerManager.syncPlaybackProgress()
+            playbackProgressState.value
+        }
         if (progress.currentPositionMs > 0L) {
             lastSavedProgressUri = session.sourceUri
             lastSavedProgressMs = progress.currentPositionMs
@@ -3669,6 +4140,10 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
 
     fun startOfflineDownloadForActiveSession() {
         val session = _uiState.value.activeSession ?: return
+        if (session.isYouTube) {
+            _uiState.update { it.copy(toastMessage = "Offline downloads are disabled for YouTube content.") }
+            return
+        }
         if (session.isLocalFile) {
             _uiState.update { it.copy(toastMessage = "Already playing from local storage") }
             return
@@ -3995,19 +4470,33 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
         serverType: String,
         baseUrl: String,
         username: String,
-        secret: String
+        secret: String,
+        region: String = "auto",
+        bucketName: String = "",
+        pathStyle: Boolean = true
     ) {
         val cleanUrl = LocalNetworkClient.normalizeBaseUrl(baseUrl)
         if (cleanUrl.isBlank()) {
             _localNetworkState.update {
-                it.copy(errorMessage = "Enter a valid http:// or https:// server URL (e.g. https://webdav.torbox.app/)")
+                it.copy(errorMessage = "Enter a valid http:// or https:// server URL (e.g. https://t3.storage.dev)")
             }
             return
         }
         val cleanUser = username.trim()
+        val cleanRegion = if (serverType.equals(LocalNetworkClient.TYPE_S3, ignoreCase = true)) {
+            S3Client.normalizeRegion(region)
+        } else {
+            region.trim().ifEmpty { "auto" }
+        }
+        val cleanBucket = bucketName.trim().trim('/')
         val hostFallback = cleanUrl.substringAfter("://").substringBefore("/")
         val displayName = name.trim().ifBlank {
-            if (cleanUser.isNotBlank()) "$hostFallback ($cleanUser)" else hostFallback
+            when {
+                serverType.equals(LocalNetworkClient.TYPE_S3, ignoreCase = true) && cleanBucket.isNotBlank() ->
+                    "$hostFallback ($cleanBucket)"
+                cleanUser.isNotBlank() -> "$hostFallback ($cleanUser)"
+                else -> hostFallback
+            }
         }
         viewModelScope.launch {
             val entity = NetworkServerEntity(
@@ -4015,8 +4504,11 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
                 serverType = serverType.uppercase(),
                 baseUrl = cleanUrl,
                 usernameEnc = CredentialVault.encrypt(cleanUser),
-                // Preserve password byte-for-byte without trimming special chars or edge spaces
-                secretEnc = CredentialVault.encrypt(secret)
+                // Preserve secret/password byte-for-byte without trimming special chars or edge spaces
+                secretEnc = CredentialVault.encrypt(secret),
+                region = cleanRegion,
+                bucketName = cleanBucket,
+                pathStyle = pathStyle
             )
             val id = networkServerDao.upsert(entity)
             _uiState.update { it.copy(toastMessage = "Saved $displayName (${serverType.uppercase()})") }
@@ -4031,20 +4523,34 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
         baseUrl: String,
         username: String,
         secret: String,
-        keepExistingSecretIfBlank: Boolean = true
+        keepExistingSecretIfBlank: Boolean = true,
+        region: String = "auto",
+        bucketName: String = "",
+        pathStyle: Boolean = true
     ) {
         val cleanUrl = LocalNetworkClient.normalizeBaseUrl(baseUrl)
         if (cleanUrl.isBlank()) {
             _localNetworkState.update {
-                it.copy(errorMessage = "Enter a valid http:// or https:// server URL (e.g. https://webdav.torbox.app/)")
+                it.copy(errorMessage = "Enter a valid http:// or https:// server URL (e.g. https://t3.storage.dev)")
             }
             return
         }
         val existing = networkServers.value.firstOrNull { it.id == serverId } ?: return
         val cleanUser = username.trim()
+        val cleanRegion = if (serverType.equals(LocalNetworkClient.TYPE_S3, ignoreCase = true)) {
+            S3Client.normalizeRegion(region)
+        } else {
+            region.trim().ifEmpty { existing.region }
+        }
+        val cleanBucket = bucketName.trim().trim('/')
         val hostFallback = cleanUrl.substringAfter("://").substringBefore("/")
         val displayName = name.trim().ifBlank {
-            if (cleanUser.isNotBlank()) "$hostFallback ($cleanUser)" else hostFallback
+            when {
+                serverType.equals(LocalNetworkClient.TYPE_S3, ignoreCase = true) && cleanBucket.isNotBlank() ->
+                    "$hostFallback ($cleanBucket)"
+                cleanUser.isNotBlank() -> "$hostFallback ($cleanUser)"
+                else -> hostFallback
+            }
         }
         val encryptedSecret = if (secret.isEmpty() && keepExistingSecretIfBlank) {
             existing.secretEnc
@@ -4057,7 +4563,10 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
                 serverType = serverType.uppercase(),
                 baseUrl = cleanUrl,
                 usernameEnc = CredentialVault.encrypt(cleanUser),
-                secretEnc = encryptedSecret
+                secretEnc = encryptedSecret,
+                region = cleanRegion,
+                bucketName = cleanBucket,
+                pathStyle = pathStyle
             )
             networkServerDao.update(updated)
             _uiState.update { it.copy(toastMessage = "Updated $displayName") }
@@ -4069,7 +4578,10 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
         serverType: String,
         baseUrl: String,
         username: String,
-        secret: String
+        secret: String,
+        region: String = "auto",
+        bucketName: String = "",
+        pathStyle: Boolean = true
     ) {
         viewModelScope.launch {
             _localNetworkState.update {
@@ -4084,7 +4596,10 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
                 baseUrl = baseUrl,
                 serverType = serverType,
                 username = username.trim(),
-                secret = secret
+                secret = secret,
+                region = region,
+                bucketName = bucketName,
+                pathStyle = pathStyle
             )
             _localNetworkState.update {
                 it.copy(
@@ -4261,6 +4776,10 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
                 RemotePushAction.SET_NORDVPN_TOKEN -> {
                     _webRemoteState.update { it.copy(lastReceivedAction = "NordVPN Access Key applied") }
                     loginNordVpnWithToken(payload)
+                }
+                RemotePushAction.SET_YOUTUBE_API_KEY -> {
+                    _webRemoteState.update { it.copy(lastReceivedAction = "YouTube API Key saved") }
+                    saveYouTubeApiKey(payload)
                 }
                 RemotePushAction.IMPORT_SYNC_JSON -> {
                     _webRemoteState.update { it.copy(lastReceivedAction = "Wi-Fi Sync snapshot imported") }

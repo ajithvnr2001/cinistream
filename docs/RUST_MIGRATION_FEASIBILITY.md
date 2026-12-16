@@ -1,6 +1,6 @@
 # CineStream — Rust Migration Feasibility Audit (`erkamyaman/rust-anything`)
 
-> **Version Audited**: CineStream **v1.51** (`versionCode = 51`, 91 Kotlin files, 48,927 LOC, 1,121 functions, 14.04 MB APK)
+> **Version Audited**: CineStream **v1.51** (`versionCode = 51`, 96 Kotlin files, 52,506 LOC, 14.15 MB APK)
 > **Tool Audited**: [`erkamyaman/rust-anything`](https://github.com/erkamyaman/rust-anything) (cloned & inspected directly: `src/android.rs`, `src/lang/kotlin.rs`, `skills/rust-anything/languages/kotlin.md`, `skills/rust-anything/whole-app.md`, `docs/whole-apps.md`, `docs/STATUS.md`)
 
 ---
@@ -9,10 +9,10 @@
 
 | Question | Verdict | Summary |
 | :--- | :---: | :--- |
-| **Can the entire CineStream Android app be migrated to pure Rust?** | **NO** | **92.0%** of CineStream (`~45.0k / 48,927 LOC`) is directly bound to Android/AndroidX frameworks (Jetpack Compose UI, Media3 `ExoPlayer` / `MediaCodec` / `SurfaceView`, Room SQLite, DataStore, Android Keystore, `VpnService`, Play Services Cronet). `rust-anything` itself explicitly states: *"UI, lifecycle and SDK-only classes stay in Kotlin."* |
+| **Can the entire CineStream Android app be migrated to pure Rust?** | **NO** | **~93%** of CineStream (`~48.9k / 52,506 LOC`) is directly bound to Android/AndroidX frameworks (Jetpack Compose UI, Media3 `ExoPlayer` / `MediaCodec` / `SurfaceView` / GL shaders, Room SQLite, DataStore, Android Keystore, `VpnService`, Play Services Cronet). `rust-anything` itself explicitly states: *"UI, lifecycle and SDK-only classes stay in Kotlin."* |
 | **Can `rust-anything` incrementally port selected pure-Kotlin functions to Rust `.so` via JNI?** | **YES — selectively, with major caveats** | `rust-anything` has a tested `build --profile android` JNI pipeline (`arm64-v8a`, `armeabi-v7a`, `x86_64` with 16 KB ELF alignment), **but** out-of-the-box only **2 trivial formatting functions** in CineStream match its strict Kotlin bridge rules without refactoring, and its generated Java runtime requires **API 26+** (`MIN_API = 26`) whereas CineStream targets **`minSdk = 24`** (Android 7.0+ TV boxes). |
 | **Can it be built right now in this cloud container?** | **NO (missing toolchain)** | This build container has **no `rustc`, no `cargo`, no `clang`/`gcc`, and no Android NDK** (`ANDROID_SDK_ROOT/ndk` absent). Building Rust JNI libraries requires a local/CI machine with Rust, Android NDK r28+, `kotlinc`, and target triples (`aarch64-linux-android`, `armv7-linux-androideabi`). |
-| **Should CineStream migrate parts to Rust for speed?** | **NOT RECOMMENDED** | Every actual CPU/network hotspot in CineStream is **already native C/C++/Go**: FFmpeg (`libavcodec.so` / `libswscale.so` / `libswresample.so`), WireGuard NordLynx (`libwg-go.so`), and Cronet HTTP/3 (Google Play Services C++ BoringSSL/QUIC). Porting small Kotlin parsers adds JNI overhead + 0.5–3 MB per ABI to our tight 14.04 MB APK for negligible real-world gain. |
+| **Should CineStream migrate parts to Rust for speed?** | **NOT RECOMMENDED** | Every actual CPU/network hotspot in CineStream is **already native C/C++/Go**: FFmpeg (`libavcodec.so` / `libswscale.so` / `libswresample.so`), WireGuard NordLynx (`libwg-go.so`), and Cronet HTTP/3 (Google Play Services C++ BoringSSL/QUIC). Porting small Kotlin parsers adds JNI overhead + 0.5–3 MB per ABI to our tight 14.15 MB APK for negligible real-world gain. |
 
 ---
 
@@ -73,15 +73,15 @@ Running `rust-anything`'s exact `src/lang/kotlin.rs` export filter across all **
 
 ## 3. Why CineStream's Real Hotspots Are ALREADY Native
 
-Inspecting the actual compiled **`cinistream-v51.apk`** (**14,719,607 bytes / 14.04 MB**) shows that **65% of the APK is already hand-optimized native C/ASM/Go**:
+Inspecting the actual compiled **`cinistream-v51.apk`** (**14,832,781 bytes / 14.15 MB**) shows that **65% of the APK is already hand-optimized native C/ASM/Go**:
 
 | Layer inside `cinistream-v51.apk` | Compressed Size | Raw Size | Language |
 | :--- | :---: | :---: | :--- |
-| **NextLib FFmpeg** (`libavcodec`, `libavutil`, `libswscale`, `libswresample`, `libmedia3ext` × 2 ABIs) | **6.50 MB** | 14.29 MB | **Native C / ARM NEON Assembly** |
+| **NextLib FFmpeg** (`libavcodec`, `libavutil`, `libswscale`, `libswresample`, `libmedia3ext` × 2 ABIs) | **6.55 MB** | 14.33 MB | **Native C / ARM NEON Assembly** |
 | **WireGuard NordLynx** (`libwg-go.so` × 2 ABIs) | **2.56 MB** | 6.24 MB | **Native Go** |
 | **Play Services Cronet** (HTTP/3 QUIC + BoringSSL, loaded dynamically from GMS) | **0 MB in APK** | System | **Native C++** |
 | **Android `MediaCodec` + SurfaceFlinger + `GZIPInputStream` (`zlib`) + SQLite** | **0 MB in APK** | OS | **Native C/C++** |
-| **All 91 Kotlin files + Jetpack Compose + Media3 + Room + OkHttp (3 DEX files)** | **4.14 MB** | 9.35 MB | **Kotlin / ART AOT+JIT** |
+| **All 96 Kotlin files + Jetpack Compose + Media3 + Room + OkHttp (3 DEX files)** | **4.23 MB** | 9.54 MB | **Kotlin / ART AOT+JIT** |
 
 Adding Rust `.so` libraries for both `arm64-v8a` and `armeabi-v7a` would:
 1. Add **~0.6 MB–2.5 MB compressed per ABI** (+1.2–5 MB APK bloat) just for Rust `std` + panic/allocator + serde/parser crates.

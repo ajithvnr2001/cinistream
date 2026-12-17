@@ -319,6 +319,8 @@ class CineStreamV24FeaturesTest {
             <tv>
               <channel id="sun.tv.in">
                 <display-name>Sun TV HD</display-name>
+                <display-name>Sun TV</display-name>
+                <display-name>Sun-TV</display-name>
               </channel>
               <programme start="20261124120000 +0000" stop="20261124130000 +0000" channel="sun.tv.in">
                 <title>Afternoon Cinema</title>
@@ -330,12 +332,18 @@ class CineStreamV24FeaturesTest {
             </tv>
         """.trimIndent()
 
-        val index = XmltvEpgParser.parseXmlString(xml, nowMs = nowMs)
+        val guide = XmltvEpgParser.parseXml(xml.byteInputStream(), nowMs)
+        val index = guide.byChannel
+        assertEquals(2, guide.programCount)
+        assertEquals(index["suntvin"], index["suntvhd"])
+        assertEquals(index["suntvin"], index["suntv"])
         val nowNext = XmltvEpgParser.resolveNowNext(index, playlist.entries[0], nowMs = nowMs)
         assertNotNull(nowNext)
         assertEquals("Afternoon Cinema", nowNext!!.now?.title)
         assertEquals("Evening News", nowNext.next?.title)
         assertEquals(0.5f, nowNext.now!!.progressFraction(nowMs), 0.02f)
+        val after = XmltvEpgParser.resolveNowNext(index, playlist.entries[0], nowNext.now!!.endMs)
+        assertEquals("Evening News", after?.now?.title)
     }
 
     // -------------------------------------------------------------------------

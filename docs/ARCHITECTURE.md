@@ -1,6 +1,8 @@
-# CineStream Architecture & Codebase Guide (v1.51)
+# CineStream Architecture & Codebase Guide (v1.54)
 
-This document provides an end-to-end architectural reference for **CineStream v1.51** (`com.aistudio.cinestream.vqxkpm`, **96 Kotlin files / 52,506 LOC**, **`cinistream-v51.apk` 14.15 MB**), detailing how the app coordinates Jetpack Compose Material 3 UI, v1.51 **Video Frame-Freeze Detection & Surface-Safe Recovery (`VideoFreezeWatchdog`)**, **HDR10 / Dolby Vision SDR Tone Mapping (`HdrToneMappingEngine` + `HdrToneMapGlEffect`)**, **Android TV Multi-Codec & ABR Stabilization**, modular player hosts (`PlayerVideoSurfaceHost`, `PlayerHudOverlays`, `PlayerSheetsHost`), v1.49–v1.50 **Automatic Audio, Lip-Sync & Subtitle Drift Detector (`AutoSyncEngine`, `MkvSyncInspector`, `SpeechVadAudioProcessor`, `AutoSyncAlertPolicy`, `AutoSyncSection`, native embedded subtitle shifting in `AudioSyncMediaSource`, persistent DataStore ON/OFF toggle, and non-sticky 6s banner)**, v1.48 **Cold-Launch Safety Hardening (lazy `VideoFrameMetadataListener` attachment in `loadMedia()` and clean AGP v2 APK signing)**, v1.46 **Anywhere Subtitle Placement & Dual Opacity (`SubtitlePlacementEngine`, `SubtitlePositionPanel`)**, v1.45 **Auto-Switching `SurfaceView` ↔ GPU-Matrix `TextureView` `VideoResizeEngine` & `TvResizeControlPanel`**, v1.43–v1.44 **Netflix-Style Center Transport & Unified `AudioQualitySheet`**, adaptive HTTP/3 Cronet + HTTP/2 OkHttp + WireGuard NordLynx networking, v1.42 **Direct Signed CDN & Active-Mirror-First Multi-CDN Failover (`DownloadDiagnostics`)**, v1.40 zero-wait progressive range & resume-aware HLS prefetching, Media3 `1.11.1` + NextLib FFmpeg playback, `AudioSyncMediaSource` + `ExternalAudioMediaSource`, Movie Collections with per-movie IMDb enrichment, 8×/4×→1× resumable offline downloads with external audio bundling, extraction-time HLS subtitle transcoding, multi-account WebDAV/Jellyfin, Room v4 + Android Keystore persistence, and zero-OOM memory engineering across phones and 32-bit Android 9 TVs.
+CineStream uses a single Compose activity. The view model owns navigation, playlist state and the playback session. `CinePlayerManager` coordinates Media3, decoders and networking. The YouTube host uses the official iframe player instead of Media3. See [release instructions](RELEASE.md) for packages, signing and runtime checks.
+
+On a cold `ACTION_VIEW`, a buffered channel keeps navigation events until the UI collects them. For native video, the manager prepares on a sized surface or after 1,500 ms if no surface arrives. Background playback can start immediately. A decoder counter can advance even when the display stays black; verify the displayed picture as well as Stats.
 
 ---
 
@@ -98,8 +100,8 @@ User Taps Play (or JSON Playlist Item / Collection Movie / Series Episode with E
         │   │     ├── Android TV / Low-RAM (<=400 MB heap): RAM-Direct (0 eMMC writes)         │
         │   │     └── Phones / Tablets: 128 MB SimpleCache w/ 128 KB CacheDataSink             │
         │   ├─► HlsMediaSource.Factory / DefaultMediaSourceFactory                             │
-        │   │     ├── Tolerant TS flags (FLAG_ALLOW_NON_IDR_KEYFRAMES | DETECT_ACCESS_UNITS)   │
-        │   │     └── FastStreamingLoadErrorHandlingPolicy (500 ms retry; instant 4xx fail)    │
+        │   │     ├── Non-IDR keyframes; slice detection only for undelimited AVC              │
+        │   │     └── FastStreamingLoadErrorHandlingPolicy (bounded status retries, mirrors)    │
         │   └─► AudioSyncMediaSource (AudioSyncMediaPeriod + AudioOffsetSampleStream)          │
         │         └── Shifts embedded C.TRACK_TYPE_AUDIO (±60m) & C.TRACK_TYPE_TEXT PTS        │
         │             natively at the SampleStream boundary + records first-track PTS skew     │
@@ -185,7 +187,10 @@ User Taps Play (or JSON Playlist Item / Collection Movie / Series Episode with E
 | `SubtitleHelper.kt` | Resolves local/remote `.srt`, `.vtt`, `.ass`, `.ssa`, `.ttml` URIs, shifts timestamps, and exposes `SubtitleMediaSourceBuilder` (`ProgressiveMediaSource` + `SubtitleExtractor` → `application/x-media3-cues`) for HLS sidecar subtitles. |
 | `JsonPlaylistParser.kt` | Streaming 4 MB-capped JSON catalog parser supporting Movies, **Movie Collections** (nested `movies[]` & flat `"collection"` grouping), nested/flat Series, categories, mirrors, inherited HTTP headers, subtitles, **external audio URLs (`PlaylistAudioSpec`)**, and IMDb IDs. |
 | `M3uPlaylistParser.kt` | `#EXTM3U` / `#EXTINF` parser supporting `tvg-logo`, `tvg-id`, `group-title`, and `#EXTM3U url-tvg` EPG auto-discovery. |
-| `XmltvEpgParser.kt` | Streaming `.xml` / `.xml.gz` XMLTV parser matching channel IDs/names to compute live Now/Next programs and progress fractions. |
+| `XmltvEpgParser.kt` | Counts each accepted programme once. The separate lookup index includes channel IDs and display aliases. Channel rows observe guide changes and a shared one-second clock. |
+| `TransportStreamExtractors.kt` | Peeks up to 128 TS packets without consuming input. For undelimited AVC, enables slice detection and attaches non-picture prefixes to the following picture. Used by standalone TS and the primary and external HLS sources. |
+| `TransportObservations.kt` | Associates a negotiated protocol with the current media origin. Resets on source change. |
+| `YouTubePlayerSurfaceHost.kt`, `YouTubeHandoff.kt` | Distinguish readiness from playback. On provider error or startup timeout, release the WebView; Retry creates a fresh player. Offer a YouTube link or QR when the OS has no working handler. |
 | `ImdbMetadataClient.kt` | Extracts `tt\d+` IMDb IDs and hydrates poster artwork, ratings, and release years asynchronously (including every individual film inside Movie Collections). |
 | `LocalNetworkClient.kt` | Multi-account cloud/LAN media browser implementing RFC 4918 WebDAV `PROPFIND` (with same-origin redirect preservation, cross-origin `Authorization` stripping, XXE-disabled multi-`propstat` XML parsing, byte-for-byte UTF-8 Basic Auth, sibling subtitle auto-discovery, and connection testing) plus Jellyfin REST API browsing. |
 | `OfflineDownloadManager.kt` | Zero-permission app-private downloader (`filesDir/offline_downloads/`) with **8× parallel HLS** (AES-128, `#EXT-X-MAP`, `#EXT-X-BYTERANGE`, separate `#EXT-X-MEDIA:TYPE=AUDIO`) and **4× multi-chunk `206` progressive** engines, `download_state.json` checkpoint resume, automatic network-off & Wi-Fi ↔ Cellular recovery, Multi-Quality × Multi-Audio probing (`inspectDownloadOptions` + `mergeExternalAudioOptions`), and resumable external audio sidecar bundling (`ext_audio/` + canonical-path-checked `offline_audio.json`). |
@@ -233,13 +238,11 @@ To keep Compose frame times under 4 ms on low-RAM Android TVs:
 
 ## 5. Deterministic Resource Lifecycle
 
-When exiting `PlayerScreen` (or switching decoders):
+When leaving native playback without background audio:
 1. Persist exact playback position + per-video audio/subtitle delay to Room v4.
 2. Execute `CinePlayerManager.stopAndTrimBuffers()`:
-   - `player.playWhenReady = false`
-   - `player.clearVideoSurface()` (releases 24–40 MB 4K GPU/ION surfaces)
-   - `player.stop()` and `player.clearMediaItems()`
-   - `allocator.trim()` (returns 64 KB Java heap segments)
-   - `parallelPrefetchManager.clearAll()` (releases in-flight segment RAM)
-   - `volumeBooster.release()` (releases native AudioFX)
-3. Pop back to `HomeScreen` with a clean heap and zero leaked surfaces.
+   - Cancel deferred preparation and pending recovery, save the last progress sample and reset both prefetch sessions.
+   - Set `player.playWhenReady = false` and detach frame metadata callbacks.
+   - Call `player.stop()` **before** `player.clearVideoSurface()` to stop the decoder while its output is still valid.
+   - Call `player.clearMediaItems()`, `allocator.trim()` and `volumeBooster.release()`.
+3. Return to `HomeScreen`. For an in-player decoder change, retain the stationary surface on ARM TVs, low-RAM TVs and API 29 or older. Modern native x86_64 TVs with sufficient memory can also register NextLib video.

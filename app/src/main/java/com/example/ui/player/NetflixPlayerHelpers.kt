@@ -112,7 +112,11 @@ object AudioQualityBadgeFormatter {
     }
 
     fun resolveShortAudioCode(selectedAudio: TrackOption?, isExternalAudioActive: Boolean): String {
-        if (isExternalAudioActive || selectedAudio?.isExternal == true) return "EXT"
+        if (isExternalAudioActive || selectedAudio?.isExternal == true) {
+            val code = selectedAudio?.language?.substringBefore('-')?.uppercase(Locale.US)
+                ?.takeIf { it.length in 2..3 && it != "UND" && it.all(Char::isLetter) }
+            return if (code != null) "EXT $code" else "EXT"
+        }
         if (selectedAudio == null) return "Audio"
 
         val lang = selectedAudio.language?.trim()?.lowercase(Locale.US).orEmpty()

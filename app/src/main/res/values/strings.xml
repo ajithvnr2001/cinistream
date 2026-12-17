@@ -1,5 +1,26 @@
 <resources>
     <string name="app_name">CineStream</string>
+    <plurals name="catalog_titles">
+        <item quantity="one">%1$d title</item>
+        <item quantity="other">%1$d titles</item>
+    </plurals>
+    <string name="catalog_no_matches">No matching titles</string>
+    <plurals name="catalog_results">
+        <item quantity="one">%1$d title · Select a poster to play</item>
+        <item quantity="other">%1$d titles · Select a poster to play</item>
+    </plurals>
+    <plurals name="playlist_items_loaded">
+        <item quantity="one">Loaded %1$d item from %2$s</item>
+        <item quantity="other">Loaded %1$d items from %2$s</item>
+    </plurals>
+    <plurals name="playlist_streams">
+        <item quantity="one">%1$d stream</item>
+        <item quantity="other">%1$d streams</item>
+    </plurals>
+    <plurals name="epg_programs">
+        <item quantity="one">%1$d program</item>
+        <item quantity="other">%1$d programs</item>
+    </plurals>
     <string name="app_tagline">MKV · MP4 · HLS · M3U</string>
     <string name="hero_subtitle">Paste a link or open a file.</string>
     <string name="stream_url_label">Stream URL</string>
@@ -144,8 +165,14 @@
     <string name="cd_prev_episode">Play previous episode</string>
     <string name="cd_prev_film">Play previous film</string>
     <string name="cd_next_film">Play next film</string>
-    <string name="cd_rewind_seconds">Rewind %1$d seconds</string>
-    <string name="cd_forward_seconds">Forward %1$d seconds</string>
+    <plurals name="cd_rewind_seconds">
+        <item quantity="one">Rewind %1$d second</item>
+        <item quantity="other">Rewind %1$d seconds</item>
+    </plurals>
+    <plurals name="cd_forward_seconds">
+        <item quantity="one">Forward %1$d second</item>
+        <item quantity="other">Forward %1$d seconds</item>
+    </plurals>
     <string name="tv_resize_panel_title">Resize &amp; Zoom</string>
     <string name="tv_resize_zoom_label">Zoom</string>
     <string name="tv_resize_reset">Reset</string>

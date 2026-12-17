@@ -3,8 +3,16 @@ package com.example
 import android.content.pm.PackageManager
 import android.os.Looper
 import android.util.Log
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performKeyInput
+import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performTextReplacement
+import androidx.compose.ui.test.pressKey
 import androidx.test.core.app.ApplicationProvider
 import com.example.data.AppDatabase
 import com.example.data.MediaHistoryEntity
@@ -84,6 +92,33 @@ class MainActivityLaunchTest {
                 nonBenignFatalLogs.joinToString("\n") { "${it.tag}: ${it.msg} -> ${it.throwable}" },
             nonBenignFatalLogs.isEmpty()
         )
+    }
+
+    @Test
+    fun rejectedStreamCanBeClearedOrEditedWithoutLosingHome() {
+        val input = composeRule.onNodeWithTag("stream_url_input")
+        val error = composeRule.onNodeWithText("Link must start with http://, https://, or content://", useUnmergedTree = true)
+        for (clear in listOf(true, false)) {
+            input.performScrollTo().performTextReplacement("badlink")
+            composeRule.onNodeWithTag("play_stream_button").performScrollTo().performClick()
+            error.assertExists()
+            if (clear) composeRule.onNodeWithTag("clear_url_button").performScrollTo().performClick()
+            else input.performTextReplacement("https://media.example/movie.mp4")
+            error.assertDoesNotExist()
+            input.assertExists()
+        }
+    }
+
+    @Test
+    @OptIn(ExperimentalTestApi::class)
+    fun hardwareEnterOnRejectedStreamDoesNotActivateAnotherHomeAction() {
+        val input = composeRule.onNodeWithTag("stream_url_input")
+        input.performScrollTo().performClick().performTextReplacement("badlink")
+        input.performKeyInput { pressKey(Key.Enter) }
+        composeRule.onNodeWithText(
+            "Link must start with http://, https://, or content://", useUnmergedTree = true
+        ).assertExists()
+        composeRule.onNodeWithText("DNS & VPN").assertDoesNotExist()
     }
 
     @Test

@@ -27,7 +27,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
@@ -184,12 +183,26 @@ internal fun YouTubePlayerSurfaceHost(
     val latestStartPositionMs = rememberUpdatedState(startPositionMs)
 
     var isReady by remember { mutableStateOf(false) }
-    var isBuffering by remember(safeVideoId, sessionGeneration) { mutableStateOf(true) }
+    var isBuffering by remember { mutableStateOf(true) }
+    var startedGeneration by remember { mutableLongStateOf(-1L) }
+    var failedGeneration by remember { mutableLongStateOf(-1L) }
     var activeLoadedVideoId by remember { mutableStateOf<String?>(null) }
     var activeLoadedGeneration by remember { mutableLongStateOf(-1L) }
     var activeEmbedHost by remember { mutableStateOf(YOUTUBE_EMBED_HOST) }
     var retriedFallbackKey by remember { mutableStateOf<String?>(null) }
     var createdWebView by remember { mutableStateOf<WebView?>(null) }
+
+    // Some sign-in challenges leave the official player at UNSTARTED with metadata and
+    // a duration, without ever sending onError. Don't infer a provider-specific cause.
+    LaunchedEffect(safeVideoId, sessionGeneration) {
+        val vid = safeVideoId ?: return@LaunchedEffect
+        kotlinx.coroutines.delay(15_000L)
+        if (startedGeneration != sessionGeneration && failedGeneration != sessionGeneration) {
+            isBuffering = false
+            failedGeneration = sessionGeneration
+            latestOnError.value(vid, 0, "YouTube hasn’t started playback. Try again or open the video in YouTube.", false)
+        }
+    }
 
     LaunchedEffect(safeVideoId, sessionGeneration, isReady) {
         val vid = safeVideoId
@@ -252,25 +265,18 @@ internal fun YouTubePlayerSurfaceHost(
         if (safeVideoId != null) {
             val mainHandler = remember { Handler(Looper.getMainLooper()) }
 
-            DisposableEffect(Unit) {
-                onDispose {
-                    createdWebView?.let { wv ->
-                        controller.detach(wv)
-                        runCatching {
-                            wv.stopLoading()
-                            wv.loadUrl("about:blank")
-                            wv.removeJavascriptInterface(JS_BRIDGE_NAME)
-                            wv.destroy()
-                        }
-                    }
-                    createdWebView = null
-                }
-            }
-
             AndroidView(
                 modifier = Modifier
                     .fillMaxSize()
                     .testTag("youtube_iframe_webview"),
+                onRelease = { webView ->
+                    createdWebView = null
+                    mainHandler.removeCallbacksAndMessages(null)
+                    controller.detach(webView)
+                    webView.removeJavascriptInterface(JS_BRIDGE_NAME)
+                    webView.stopLoading()
+                    webView.destroy()
+                },
                 factory = { ctx ->
                     WebView(ctx).apply {
                         layoutParams = ViewGroup.LayoutParams(
@@ -334,10 +340,18 @@ internal fun YouTubePlayerSurfaceHost(
                             }
                         }
 
+                        // Ignore callbacks queued by a previous attempt, including metadata
+                        // arriving after the iframe has already reported a terminal error.
+                        val hostView = this
+                        fun postIfActive(action: () -> Unit) {
+                            mainHandler.post {
+                                if (createdWebView === hostView && failedGeneration != latestGeneration.value) action()
+                            }
+                        }
                         val bridge = object {
                             @JavascriptInterface
                             fun onReady() {
-                                mainHandler.post {
+                                postIfActive {
                                     isReady = true
                                     controller.markReady(true)
                                     val vid = latestVideoId.value
@@ -355,13 +369,15 @@ internal fun YouTubePlayerSurfaceHost(
 
                             @JavascriptInterface
                             fun onStateChange(stateCode: Int) {
-                                mainHandler.post {
+                                postIfActive {
                                     when (stateCode) {
                                         YT_STATE_BUFFERING -> {
                                             isBuffering = true
                                             latestOnUpdate.value(false, true, -1L, -1L)
                                         }
                                         YT_STATE_PLAYING -> {
+                                            startedGeneration = latestGeneration.value
+                                            failedGeneration = -1L
                                             isBuffering = false
                                             controller.updateRuntimeState(true, -1L, -1L)
                                             latestOnUpdate.value(true, false, -1L, -1L)
@@ -383,7 +399,7 @@ internal fun YouTubePlayerSurfaceHost(
 
                             @JavascriptInterface
                             fun onProgress(currentSec: Double, durationSec: Double, playing: Boolean) {
-                                mainHandler.post {
+                                postIfActive {
                                     val posMs = if (currentSec.isFinite() && currentSec >= 0.0) {
                                         (currentSec * 1000.0).toLong()
                                     } else {
@@ -401,7 +417,7 @@ internal fun YouTubePlayerSurfaceHost(
 
                             @JavascriptInterface
                             fun onError(errorCode: Int) {
-                                mainHandler.post {
+                                postIfActive {
                                     val vid = latestVideoId.value
                                     val gen = latestGeneration.value
                                     val attemptKey = "$vid:$gen"
@@ -436,11 +452,12 @@ internal fun YouTubePlayerSurfaceHost(
                                             "UTF-8",
                                             null
                                         )
-                                        return@post
+                                        return@postIfActive
                                     }
 
                                     isBuffering = false
                                     controller.updateRuntimeState(false, -1L, -1L)
+                                    failedGeneration = latestGeneration.value
                                     val (message, unplayable) = mapYouTubeIframeError(errorCode)
                                     latestOnError.value(
                                         vid,
@@ -583,7 +600,7 @@ internal fun mapYouTubeIframeError(errorCode: Int): Pair<String, Boolean> = when
     2 -> "Invalid YouTube video ID or playback parameter." to true
     5 -> "HTML5 playback error in embedded YouTube player." to false
     100 -> "This YouTube video is private, deleted, or unavailable." to true
-    101, 150 -> "Playback restricted: the uploader disabled embedded playback for this video." to true
+    101, 150 -> "YouTube didn’t allow playback in this app (code $errorCode). Try opening the video in YouTube." to true
     152 -> "Embedded playback restricted for this video (code 152)." to true
     153 -> "YouTube player configuration or referrer error (code 153)." to false
     else -> "YouTube playback error (code $errorCode)." to false

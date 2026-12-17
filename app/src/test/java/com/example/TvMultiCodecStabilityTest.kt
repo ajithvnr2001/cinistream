@@ -16,6 +16,8 @@ import com.example.player.CinePlayerManager
 import com.example.player.DecoderFallbackHelper
 import com.example.player.HdrToneMapShaders
 import com.example.player.MultiCodecAbrPolicy
+import com.example.player.SmartMediaCodecSelector
+import com.example.player.VideoDecoderMode
 import com.example.player.VideoFreezeRecoveryAction
 import com.example.player.VideoFreezeWatchdog
 import com.example.player.VideoResizeEngine
@@ -32,6 +34,29 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [36])
 class TvMultiCodecStabilityTest {
+
+    @Test
+    fun onlyAutomaticNonSecureEmulatorAvcUsesNativeDecoderAndAllowsHardwareRecovery() {
+        var mode = VideoDecoderMode.AUTO
+        var available = true
+        val blocked = mutableSetOf<String>()
+        val selector = SmartMediaCodecSelector(
+            modeProvider = { mode }, blockedCodecNamesProvider = { blocked },
+            hasFfmpegFallbackProvider = { available }, useEmulatorAvcWorkaround = true
+        )
+        assertTrue(selector.useNativeAvc(MimeTypes.VIDEO_H264, false, false))
+        assertFalse(selector.useNativeAvc(MimeTypes.VIDEO_H264, true, false))
+        assertFalse(selector.useNativeAvc(MimeTypes.VIDEO_H264, false, true))
+        assertFalse(selector.useNativeAvc(MimeTypes.VIDEO_H265, false, false))
+        mode = VideoDecoderMode.HARDWARE
+        assertFalse(selector.useNativeAvc(MimeTypes.VIDEO_H264, false, false))
+        mode = VideoDecoderMode.AUTO
+        available = false
+        assertFalse(selector.useNativeAvc(MimeTypes.VIDEO_H264, false, false))
+        available = true
+        blocked.add("ffmpeg")
+        assertFalse(selector.useNativeAvc(MimeTypes.VIDEO_H264, false, false))
+    }
 
     @Test
     fun stationarySurfacePolicyKeepsFitOnSurfaceViewAndRoutesResizeOrZoomToTextureView() {
@@ -244,6 +269,12 @@ class TvMultiCodecStabilityTest {
         )
 
         assertFalse(MultiCodecAbrPolicy.shouldRegisterFfmpegVideoRenderer(isTelevisionDevice = true))
+        assertTrue(MultiCodecAbrPolicy.shouldRegisterFfmpegVideoRenderer(isTelevisionDevice = true, nativeX64 = true))
+        assertFalse(
+            MultiCodecAbrPolicy.shouldRegisterFfmpegVideoRenderer(
+                isTelevisionDevice = true, useStationarySurfacePolicy = true, nativeX64 = true
+            )
+        )
         assertFalse(
             MultiCodecAbrPolicy.shouldRegisterFfmpegVideoRenderer(
                 isTelevisionDevice = false,
@@ -360,8 +391,5 @@ class TvMultiCodecStabilityTest {
     }
 
     @Test
-    fun versionIsSetTo151() {
-        assertEquals(53, BuildConfig.VERSION_CODE)
-        assertEquals("1.53", BuildConfig.VERSION_NAME)
-    }
+    fun buildConfig_matchesRelease() = assertReleaseMetadata()
 }

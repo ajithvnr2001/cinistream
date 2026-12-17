@@ -31,7 +31,8 @@ data class ExternalAudioTrack(
     val label: String,
     val formatBadge: String = "HLS",
     val isHls: Boolean = true,
-    val isDash: Boolean = false
+    val isDash: Boolean = false,
+    val language: String? = null
 ) {
     companion object {
         const val TRACK_ID_PREFIX = "ext_audio_"
@@ -39,10 +40,12 @@ data class ExternalAudioTrack(
         fun taggedTrackId(audioId: String, groupIndex: Int, trackIndex: Int): String =
             "$TRACK_ID_PREFIX$audioId:$groupIndex:$trackIndex"
 
+        // Media3's MergingMediaPeriod prefixes every Format.id with the child index and ':'.
+        // Match only an actual sidecar tag, including after nested numeric merge prefixes.
+        private val taggedId = Regex("(?:[0-9]+:)*${TRACK_ID_PREFIX}([^:]+):[0-9]+:[0-9]+")
+
         fun extractAudioId(trackId: String?): String? {
-            if (trackId.isNullOrBlank() || !trackId.startsWith(TRACK_ID_PREFIX)) return null
-            val remainder = trackId.removePrefix(TRACK_ID_PREFIX)
-            return remainder.substringBefore(':').takeIf { it.isNotBlank() }
+            return trackId?.let { taggedId.matchEntire(it)?.groupValues?.get(1) }?.takeIf { it.isNotBlank() }
         }
     }
 }
@@ -418,15 +421,15 @@ data class SampleStream(
 )
 
 object SampleStreamsCatalog {
+    val offlineDemo = SampleStream(
+        title = "Offline demo",
+        subtitleHint = "Frame counter · MP4 · 24 seconds",
+        url = "file:///android_asset/offline-demo.mp4",
+        format = StreamFormat.MP4
+    )
+
     val items = listOf(
-        SampleStream(
-            title = "The Hidden Face (2011) HLS",
-            subtitleHint = "Spanish Movie · Multi-track HLS",
-            url = "https://multicloud-s3-index.ajithvnr2001.workers.dev/pub/9f712691f8937399bfe52e34c80a450d/rustfs-demo-2/The.hidden.face.2011-hls/master.m3u8",
-            format = StreamFormat.HLS,
-            imdbId = "tt1772240",
-            releaseYear = "2011"
-        ),
+        offlineDemo,
         SampleStream(
             title = "Tears of Steel (HLS Adaptive)",
             subtitleHint = "Sci-Fi Short · Multi-bitrate HLS",
@@ -436,28 +439,20 @@ object SampleStreamsCatalog {
             releaseYear = "2012"
         ),
         SampleStream(
-            title = "Big Buck Bunny (MP4 HD)",
+            title = "Big Buck Bunny (MP4)",
             subtitleHint = "Animated Short · Progressive MP4",
-            url = "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4",
+            url = "https://storage.googleapis.com/exoplayer-test-media-0/BigBuckBunny_320x180.mp4",
             format = StreamFormat.MP4,
             imdbId = "tt1254207",
             releaseYear = "2008"
         ),
         SampleStream(
-            title = "Sintel Open Movie (HLS M3U8)",
-            subtitleHint = "Fantasy Short · HLS Stream",
-            url = "https://bitdash-a.akamaihd.net/content/sintel/hls/playlist.m3u8",
-            format = StreamFormat.M3U8,
+            title = "Sintel Trailer (MP4)",
+            subtitleHint = "Blender Open Movie · Trailer",
+            url = "https://download.blender.org/durian/trailer/sintel_trailer-480p.mp4",
+            format = StreamFormat.MP4,
             imdbId = "tt1727587",
             releaseYear = "2010"
-        ),
-        SampleStream(
-            title = "Elephants Dream (MP4)",
-            subtitleHint = "Blender Open Movie · MP4",
-            url = "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/ElephantsDream.mp4",
-            format = StreamFormat.MP4,
-            imdbId = "tt0807840",
-            releaseYear = "2006"
         )
     )
 }

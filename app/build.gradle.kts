@@ -16,8 +16,8 @@ android {
     applicationId = "com.aistudio.cinestream.vqxkpm"
     minSdk = 24
     targetSdk = 36
-    versionCode = 53
-    versionName = "1.53"
+    versionCode = 54
+    versionName = "1.54"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
@@ -66,13 +66,17 @@ android {
     create("sideload") {
       initWith(getByName("release"))
       matchingFallbacks += listOf("release")
-      ndk {
-        // Real phones, tablets, and Android TVs use 64-bit ARM (arm64-v8a) or 32-bit ARM (armeabi-v7a).
-        // Excluding x86_64 emulator libs shrinks the sideload APK to ~13 MB so workspace sync never truncates it.
-        abiFilters.clear()
-        abiFilters += listOf("arm64-v8a", "armeabi-v7a")
-      }
-      signingConfig = signingConfigs.getByName("debugConfig")
+      // Keep the native x86_64 renderer as well as both ARM ABIs. ARM translation
+      // can crash in NextLib's decoder release when leaving a Main 10 stream.
+      // Never silently sign the existing application ID with a replacement key.
+      signingConfig = signingConfigs.getByName("debugConfig").takeIf { it.storeFile?.isFile == true }
+    }
+    create("preview") {
+      initWith(getByName("sideload"))
+      matchingFallbacks += listOf("sideload", "release")
+      applicationIdSuffix = ".preview"
+      versionNameSuffix = "-preview"
+      signingConfig = signingConfigs.getByName("debug")
     }
   }
   compileOptions {

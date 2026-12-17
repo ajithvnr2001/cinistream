@@ -29,6 +29,7 @@ import java.util.concurrent.TimeUnit
  *   high-concurrency Dispatcher (`maxRequestsPerHost = 12`) so parallel segment prefetches never queue.
  * - A memory-bounded RGB_565 Coil ImageLoader so low-RAM Android TVs stream fast without OOMs.
  */
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 class CineStreamApplication : Application(), ImageLoaderFactory {
 
     val fastDnsResolver: FastDnsResolver by lazy { FastDnsResolver() }

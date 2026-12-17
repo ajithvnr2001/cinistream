@@ -32,7 +32,6 @@ import com.example.data.OfflineDownloadEntity
 import com.example.model.AbLoopState
 import com.example.model.AspectRatioMode
 import com.example.model.ChapterMarker
-import com.example.model.ChannelEpgNowNext
 import com.example.model.CollectionMovie
 import com.example.model.EpisodeSortOrder
 import com.example.model.JsonPlaylistItem
@@ -400,7 +399,6 @@ internal fun PlayerModalSheetsHost(
     onOpenDownloads: (() -> Unit)?,
     onSelectM3uEntry: (M3uEntry) -> Unit,
     onLoadEpgUrl: (String) -> Unit,
-    resolveChannelEpg: (M3uEntry) -> ChannelEpgNowNext?,
     onToggleFavoriteM3uEntry: (M3uEntry) -> Unit,
     onRefreshJsonPlaylist: () -> Unit,
     onSelectJsonItem: (JsonPlaylistItem) -> Unit,
@@ -716,7 +714,6 @@ internal fun PlayerModalSheetsHost(
             onSelectEntry = onSelectM3uEntry,
             epgState = epgState,
             onLoadEpgUrl = onLoadEpgUrl,
-            resolveChannelEpg = resolveChannelEpg,
             favoriteMediaKeys = favoriteMediaKeys,
             onToggleFavoriteEntry = onToggleFavoriteM3uEntry
         )

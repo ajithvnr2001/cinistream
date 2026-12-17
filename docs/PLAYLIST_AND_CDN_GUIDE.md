@@ -1,6 +1,6 @@
-# Playlists, Collections, External Audio, YouTube, Live TV EPG, WebDAV & Hybrid CDN Guide (v1.52)
+# Playlists, Collections, External Audio, YouTube, Live TV EPG, WebDAV & Hybrid CDN Guide
 
-CineStream v1.52 extends the existing Multi-JSON catalog and Series engine with **`eg-playlist-v4.json` YouTube & YouTube Music support** (individual videos/tracks, auto-loaded paginated playlists, YouTube series/episodes, manually grouped YouTube URLs, combined `watch?v=&list=` links, non-destructive `Original / Oldest First / Newest First / Title A–Z / Title Z–A` sorting synchronized with auto-next playback, and compliant official YouTube IFrame Player API playback—100% backward compatible with v1–v3 catalogs), alongside **Multi-JSON Movie, Movie Collection (Franchise) & Multi-Season Series catalogs**, **Active-Mirror-First Multi-CDN Playback & Offline Download Failover**, **automatic JSON-defined External Audio URLs (`eg-playlist-v3.json`)**, **M3U / M3U8 Live TV + XMLTV EPG guides**, **Multi-Account Cloud/LAN WebDAV (TorBox, Nextcloud, NAS) & Jellyfin streaming**, **Phone-to-TV Web Remote & Local Wi-Fi Sync**, automatic **IMDb metadata enrichment**, and the **5-Layer Hybrid In-App CDN & Transport Acceleration Engine**.
+Start with `eg-playlist.json` for movies and series, `eg-playlist-v2.json` for collections, `eg-playlist-v3.json` for external audio and `eg-playlist-v4.json` for YouTube. The player also accepts M3U channel lists with XMLTV guides. When a guide finishes loading, the open channel sheet updates Now/Next. Alternate channel names support lookup without increasing the program count.
 
 ---
 
@@ -167,6 +167,7 @@ Any **Movie**, **Collection Film**, or **Series Episode** in a JSON playlist can
 Flat `"episodes"` arrays (with `"season"` / `"seasonNumber"`) are also grouped into seasons automatically.
 
 ### Auto-Selection, Delay Precedence & Safety Rules (`PlaylistAudioResolver`)
+- **Language and source:** A playlist's explicit `language` (or `lang`) takes precedence over the file's embedded language. The file tag is the fallback. `EXT DE · 360p` means the selected audio comes from an external German track, even if its container was tagged English. Switching to the primary audio removes `EXT`.
 - **Strict Scheme Validation & Deduplication:** Only valid `http://` and `https://` audio URLs are accepted (blank/malformed/non-HTTP entries are silently ignored); duplicate URLs on the same item are collapsed preserving the first declaration's metadata.
 - **Auto-Select Precedence:**
   1. If any track sets `"default": true` (or `selected` / `autoSelect` / `audioDefault`), the **first** such track is automatically selected on playback start.
@@ -202,6 +203,7 @@ Flat `"episodes"` arrays (with `"season"` / `"seasonNumber"`) are also grouped i
 | **Group / Genre** | `group`, `groupTitle`, `group_title`, `group-title`, `category`, `genre`, `genres[]` |
 
 ### Series & Collection Continuity Features
+- **IMDb matches:** Supply an `imdbId` to identify a specific title. Title searches require a normalized title match and a compatible year and media type. Ambiguous suggestions are ignored; a missing poster is preferable to another film's cast and artwork.
 - **Per-Episode / Per-Film Resume & `Watched` Badges:** `SeriesDetailSheet` and `CollectionDetailSheet` display per-item progress bars and emerald `Watched` pills backed by Room v4.
 - **Up-Next 10s Countdown:** Floating smoked-glass Up-Next card with *Play Now* / *Cancel* near episode or collection-film end (auto-advancing across season boundaries and franchise parts).
 
@@ -209,11 +211,11 @@ Flat `"episodes"` arrays (with `"season"` / `"seasonNumber"`) are also grouped i
 
 ## 5. 5-Layer Hybrid In-App CDN & Transport Engine
 
-1. **Multi-CDN Mirror Failover (`CdnMirrorResolver`):** Builds a deduplicated candidate chain (Primary URL → per-item `mirrors` → path-preserving `cdnMirrors` origin swaps). Permanent HTTP 4xx or parse failures fail fast (`C.TIME_UNSET`) and hop to the next mirror at the exact playback millisecond.
+1. **Mirror failover (`CdnMirrorResolver`):** Candidates are the primary URL, per-item `mirrors`, then path-preserving `cdnMirrors` origin swaps. With another candidate available, two consecutive 5xx responses normally trigger a switch. A 429 or a 503 with `Retry-After` can trigger a switch immediately. Playback requests the saved position on the new source.
 2. **Live-Streaming Parallel Prefetch (`ParallelPrefetchEngine`):** Streams `2×` (TV) / `3×` (Mobile) parallel HLS segments (resume-aware `#EXTINF` + `#EXT-X-MAP`/`#EXT-X-KEY`) + zero-wait `2–3×` progressive `206 Content-Range` lookahead with 0 ms live mid-download handoff. External HLS audio runs on an isolated **`4 MB` `externalAudioPrefetchManager`** (`2×` lookahead, 1 worker) so audio fetches accelerate in parallel without contending with primary video prefetch RAM or state.
 3. **Device-Aware Edge Cache (`MediaEdgeCache`):** **RAM-Direct** (zero eMMC writes) on Android TV/low-RAM devices; **128 MB** LRU `SimpleCache` with `128 KB` buffered `CacheDataSink` on phones/tablets (automatically bypassed on decode errors, authenticated WebDAV streams, manifests, subtitles, and local files).
-4. **Unified Custom HTTP Headers:** Inherited `Authorization`, `Referer`, `Origin`, and `User-Agent` headers sync across both Cronet (HTTP/3) and OkHttp (HTTP/2).
-5. **HTTP/3 QUIC + Self-Healing HTTP/2 + Origin Pre-Warming:** Automatic Cronet HTTP/3 upgrade, `QuicThroughputWatchdog` demotion if UDP-443 is throttled, IPv4-first DoH DNS caching, and debounced `HEAD` origin preconnects.
+4. **Custom HTTP headers:** Both Cronet and OkHttp accept inherited request headers.
+5. **Network transport:** Auto can fall back from Cronet to OkHttp after slow transfers or stalls. Stats reports the protocol observed for the active origin, e.g. `HTTP/1.1 (OkHttp)` or `HTTP/2 (Cronet)`. A client name by itself means there is no confirmed protocol yet.
 
 ---
 
@@ -282,6 +284,5 @@ CineStream v1.52 extends the existing catalog, series, and playback architecture
 - **Metadata Loading & Quota:**
   - Setting optional **`YOUTUBE_API_KEY`** in the AI Studio **Secrets** panel (injected via `BuildConfig.YOUTUBE_API_KEY`; see `.env.example`) enables official **YouTube Data API v3** loading with multi-page `playlistItems` pagination (up to 20 pages / 1,000 items), batched `/videos` duration & exact `publishedAt` enrichment, and upfront `embeddable`/`privacyStatus` detection. Subject to Google Cloud project daily API quota (10,000 units/day default).
   - Without `YOUTUBE_API_KEY` (or if API quota is exhausted), CineStream falls back automatically to official keyless YouTube endpoints (**oEmbed** for single videos/tracks and the public **Atom RSS feed** for playlists, which YouTube caps at the ~15 most recent items without duration metadata).
-- **Private / Restricted / Embed-Disabled Content:** Private playlists, region-locked items, age-gated videos requiring YouTube sign-in, and videos where the uploader disabled third-party embedding (`error 101/150`) cannot be played in an embedded player and are automatically marked unavailable / skipped in playlists.
-
+- **Playback restrictions:** Importing a title or playlist does not guarantee the provider will allow embedded playback. Codes 101 and 150 mean the embed was refused; they do not identify the reason. A playlist may advance to the next available item. For a standalone video or when no next item is available, **Retry** recreates the embedded player. **Open in YouTube** hands the link to an installed app or browser. If neither can open it, scan the QR code or use the displayed link.
 

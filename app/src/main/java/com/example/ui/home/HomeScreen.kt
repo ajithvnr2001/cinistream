@@ -10,6 +10,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -83,7 +85,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
@@ -706,6 +714,29 @@ fun HomeScreen(
     }
 }
 
+/** Wrap the whole version tag below the brand on compact displays or with large text. */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun HeroTitle(isTv: Boolean, modifier: Modifier = Modifier) {
+    FlowRow(modifier = modifier, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(
+            text = stringResource(R.string.app_name),
+            style = MaterialTheme.typography.headlineMedium,
+            color = MaterialTheme.colorScheme.onBackground,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+        Text(
+            text = if (isTv) "TV · v${BuildConfig.VERSION_NAME}" else "v${BuildConfig.VERSION_NAME}",
+            style = MaterialTheme.typography.labelSmall,
+            color = CinemaAmber,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.align(Alignment.Bottom).padding(bottom = 4.dp)
+        )
+    }
+}
+
 @Composable
 private fun TvCompactHeroHeader(
     isTv: Boolean,
@@ -762,25 +793,7 @@ private fun TvCompactHeroHeader(
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Row(
-                        modifier = Modifier.weight(1f),
-                        verticalAlignment = Alignment.Bottom,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Text(
-                            text = stringResource(R.string.app_name),
-                            style = MaterialTheme.typography.headlineMedium,
-                            color = MaterialTheme.colorScheme.onBackground,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Text(
-                            text = if (isTv) "TV · v${BuildConfig.VERSION_NAME}" else "v${BuildConfig.VERSION_NAME}",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = CinemaAmber,
-                            modifier = Modifier.padding(bottom = 4.dp)
-                        )
-                    }
+                    HeroTitle(isTv, Modifier.weight(1f))
 
                     HomePrivacyPillButton(
                         state = networkPrivacyState,
@@ -870,25 +883,7 @@ private fun CinemaHeroHeader(
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(
-                    modifier = Modifier.weight(1f),
-                    verticalAlignment = Alignment.Bottom,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Text(
-                        text = stringResource(R.string.app_name),
-                        style = MaterialTheme.typography.headlineMedium,
-                        color = MaterialTheme.colorScheme.onBackground,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Text(
-                        text = "v${BuildConfig.VERSION_NAME}",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = CinemaAmber,
-                        modifier = Modifier.padding(bottom = 4.dp)
-                    )
-                }
+                HeroTitle(isTv = false, modifier = Modifier.weight(1f))
 
                 HomePrivacyPillButton(
                     state = networkPrivacyState,
@@ -1039,6 +1034,7 @@ private fun StreamLauncherCard(
     onClearStagedSubtitle: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    var editingUrl by remember { mutableStateOf(false) }
     Surface(
         modifier = modifier.fillMaxWidth(),
         shape = RoundedCornerShape(14.dp),
@@ -1054,6 +1050,16 @@ private fun StreamLauncherCard(
                 onValueChange = onUrlChanged,
                 modifier = Modifier
                     .fillMaxWidth()
+                    .onFocusChanged { editingUrl = it.isFocused }
+                    .onPreviewKeyEvent { event ->
+                        // Submit on release. Otherwise the field's key-down clears focus,
+                        // and key-up can click the first Home action over the new player.
+                        if (!editingUrl || (event.key != Key.Enter && event.key != Key.NumPadEnter)) {
+                            return@onPreviewKeyEvent false
+                        }
+                        if (event.type == KeyEventType.KeyUp) onPlayUrl()
+                        true
+                    }
                     .tvFocusHighlight(
                         shape = RoundedCornerShape(10.dp),
                         focusedScale = 1.01f,
@@ -1109,17 +1115,19 @@ private fun StreamLauncherCard(
                     }
                 },
                 isError = uiState.inputError != null,
-                supportingText = uiState.inputError?.let { err ->
-                    { Text(err, color = MaterialTheme.colorScheme.error) }
-                } ?: if (uiState.urlInput.isNotBlank() && uiState.selectedFormat == StreamFormat.AUTO && uiState.detectedFormat != StreamFormat.AUTO) {
-                    {
+                // Keep this slot stable when editing a rejected URL or clearing a hint.
+                supportingText = {
+                    val error = uiState.inputError
+                    if (error != null) {
+                        Text(error, color = MaterialTheme.colorScheme.error)
+                    } else if (uiState.urlInput.isNotBlank() && uiState.selectedFormat == StreamFormat.AUTO && uiState.detectedFormat != StreamFormat.AUTO) {
                         Text(
                             text = "Detected ${uiState.detectedFormat.label}",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.secondary
                         )
                     }
-                } else null,
+                },
                 singleLine = true,
                 keyboardOptions = KeyboardOptions(
                     keyboardType = KeyboardType.Uri,

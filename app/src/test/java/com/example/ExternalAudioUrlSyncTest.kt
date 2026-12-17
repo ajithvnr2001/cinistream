@@ -110,6 +110,16 @@ class ExternalAudioUrlSyncTest {
     }
 
     @Test
+    fun mergedAudioTracksKeepTheirSidecarIdentity() {
+        val tag = ExternalAudioTrack.taggedTrackId("qa-42", 0, 1)
+        assertEquals("qa-42", ExternalAudioTrack.extractAudioId("1:$tag"))
+        assertEquals("qa-42", ExternalAudioTrack.extractAudioId("2:12:$tag"))
+        for (embedded in listOf(null, "0:en", "fake:$tag", "1:ext_audio_:0:1")) {
+            assertEquals(null, ExternalAudioTrack.extractAudioId(embedded))
+        }
+    }
+
+    @Test
     fun audioOnlyFilteringMediaPeriod_stripsVideoAndTextAndTagsAudioTracks() {
         val videoGroup = TrackGroup(
             "v0",
@@ -130,6 +140,7 @@ class ExternalAudioUrlSyncTest {
             id = "aud42",
             url = "https://cdn.example.com/dub/master.m3u8",
             label = "Dubbed",
+            language = "de",
             formatBadge = "HLS",
             isHls = true
         )
@@ -153,6 +164,9 @@ class ExternalAudioUrlSyncTest {
         assertEquals(C.TRACK_TYPE_AUDIO, exposedGroup.type)
         assertEquals(2, exposedGroup.length)
         assertEquals("aud42", ExternalAudioTrack.extractAudioId(exposedGroup.getFormat(0).id))
+        assertEquals("de", exposedGroup.getFormat(1).language)
+        assertFalse(exposedGroup.getFormat(1).label!!.contains("English"))
+        assertEquals("en", audioGroup.getFormat(1).language)
         assertTrue(exposedGroup.getFormat(0).label!!.contains("Dubbed"))
         assertTrue(exposedGroup.getFormat(0).label!!.contains("[HLS]"))
 
@@ -517,11 +531,12 @@ class ExternalAudioUrlSyncTest {
         val bundle1 = PlaylistAudioResolver.resolve(
             specs = listOf(
                 PlaylistAudioSpec(url = "https://cdn.example.com/a1.m3u8", label = "Track 1", isDefault = false),
-                PlaylistAudioSpec(url = "https://cdn.example.com/a2.m3u8", label = "Hindi", isDefault = true, delayMs = -5000L)
+                PlaylistAudioSpec(url = "https://cdn.example.com/a2.m3u8", label = "Hindi", language = "hi", isDefault = true, delayMs = -5000L)
             )
         )
         assertEquals(2, bundle1.tracks.size)
         assertEquals(bundle1.tracks[1].id, bundle1.autoSelectAudioId)
+        assertEquals("hi", bundle1.tracks[1].language)
         assertEquals(-5000L, bundle1.initialDelayMs)
 
         // No default flag -> automatically selects first audio URL
@@ -575,10 +590,7 @@ class ExternalAudioUrlSyncTest {
     }
 
     @Test
-    fun version39MetadataIsSet() {
-        assertEquals(53, BuildConfig.VERSION_CODE)
-        assertEquals("1.53", BuildConfig.VERSION_NAME)
-    }
+    fun releaseMetadataIsSet() = assertReleaseMetadata()
 
     private class FakeDelegateMediaPeriod(
         private val groups: TrackGroupArray,

@@ -114,6 +114,8 @@ internal fun BoxScope.PlayerHudOverlays(
     onPlayUpNextNow: () -> Unit,
     onDismissUpNext: () -> Unit,
     onRetryFormat: (StreamFormat) -> Unit,
+    onPlayOfflineDemo: () -> Unit,
+    onOpenYouTube: () -> Unit,
     onRetryWithDecoderMode: (VideoDecoderMode) -> Unit,
     onSkipBadSegment: () -> Unit,
     onHandleExit: () -> Unit,
@@ -314,6 +316,8 @@ internal fun BoxScope.PlayerHudOverlays(
 
     // Error Recovery Overlay
     if (playbackState.errorMessage != null) {
+        val remoteSample = session?.isLocalFile == false &&
+            com.example.model.SampleStreamsCatalog.items.any { it.url == session.sourceUri }
         PlayerErrorCard(
             message = playbackState.errorMessage,
             currentFormat = session?.format ?: StreamFormat.AUTO,
@@ -329,6 +333,11 @@ internal fun BoxScope.PlayerHudOverlays(
                 onInteraction()
             },
             onForceHls = { onRetryFormat(StreamFormat.HLS) },
+            alternativeAction = when {
+                session?.isYouTube == true -> "Open in YouTube" to onOpenYouTube
+                remoteSample -> "Play offline demo" to onPlayOfflineDemo
+                else -> null
+            },
             onBack = onHandleExit,
             modifier = Modifier
                 .align(Alignment.Center)

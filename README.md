@@ -1,8 +1,8 @@
 # CineStream — Universal Cinema Media Player for Android Mobile & Android TV
 
-**CineStream** (`com.aistudio.cinestream.vqxkpm`, **v1.52 / versionCode 52**) is a high-performance, zero-OOM Android video streaming and local media player built with **Kotlin**, **Jetpack Compose (Material 3)**, **AndroidX Media3 (`1.11.1`)**, **Google Play Services Cronet (`18.1.1`, HTTP/3 QUIC + TLS 1.3)**, **NextLib native FFmpeg (`1.11.1-0.16.0`)**, and **embedded WireGuard (`com.wireguard.android:tunnel`, `GoBackend`)**.
+**CineStream** (`com.aistudio.cinestream.vqxkpm`, **v1.54 / versionCode 54**) is an Android video streaming and local media player built with Kotlin, Jetpack Compose, AndroidX Media3 (`1.11.1`), Cronet, NextLib FFmpeg and WireGuard.
 
-It ships as a compact R8-shrunk universal ARM APK (**`cinistream-v52.apk`**, preserving `cinistream-v51.apk`) covering modern 64-bit phones and tablets (`arm64-v8a`) and 32-bit Android TVs (`armeabi-v7a`, including 1 GB RAM Android 9 TVs), alongside **`eg-playlist-v4.json`** (YouTube & YouTube Music + backward-compatible v3 movies/collections/series) and **`eg-playlist-v3.json`**.
+The R8 builds cover `arm64-v8a`, `armeabi-v7a` and `x86_64`. The **Preview** app installs alongside v1.53 with its own data. An in-place update requires the original signing certificate. See [build and release instructions](docs/RELEASE.md). The root APKs are historical builds.
 
 ---
 
@@ -21,7 +21,7 @@ It ships as a compact R8-shrunk universal ARM APK (**`cinistream-v52.apk`**, pre
   - **Zero-Wait Progressive `206 Range` Streaming + Extensionless CDN Acceleration:** Streams chunk 0 live with zero blocking drain (eliminating stalls during MP4 `moov` / MKV `Cues` probes and rapid seeks), lazily triggers **2–3× parallel `206 Content-Range` lookahead** after `256 KB` of sequential reading, and automatically accelerates extensionless / signed-CDN URLs (TorBox, WebDAV redirects, R2/S3) via query-param hints and `Accept-Ranges` + `Content-Type` header detection.
 - **Self-Healing HTTP/3 (QUIC) ↔ HTTP/2 (TCP) Engine (`StreamingNetworkEngine` + `QuicThroughputWatchdog`):**
   - Asynchronously initializes **Play Services Chromium Cronet** (`HTTP/3 QUIC + TLS 1.3 + BoringSSL + BBR + 0-RTT`) off the main thread, backed by an HTTP/2 OkHttp pool (`Dispatcher(maxRequests = 32, maxRequestsPerHost = 12)`, `ConnectionPool(12, 5m)`).
-  - **`QuicThroughputWatchdog` (RAM-Hit Immune):** Monitors pure `BandwidthMeter` socket throughput and mid-playback rebuffer stalls, immediately demoting UDP-throttled QUIC connections to IPv4-first **HTTP/2 TCP** at the exact millisecond. Includes a 1-tap **Network Transport (`Auto` / `HTTP/2` / `HTTP/3`)** selector in Tracks.
+  - **Network Transport** in Tracks sets a client preference. Stats reports the protocol observed in a response from the media origin (HTTP/1.1, HTTP/2 or HTTP/3). Before that, it shows just the client. In Auto, slow or stalled connections can fall back to OkHttp.
 - **Built-In Encrypted DNS (DoH) + Native In-App NordVPN NordLynx (WireGuard):**
   - 5-minute TTL IPv4-first DNS cache (`FastDnsResolver`) with 1-tap **Cloudflare `1.1.1.1`** and **Google `8.8.8.8`** DNS-over-HTTPS via direct bootstrap IPs.
   - Embedded **`NordLynxEngine`** (`GoBackend` WireGuard) exchanges your NordVPN Access Key for a Curve25519 private key (encrypted in **Android Keystore AES-256-GCM**), searches **118+ live NordVPN countries & cities**, and scopes the WireGuard tunnel per-app with `1.1.1.1` DNS—no external VPN app required.
@@ -29,13 +29,13 @@ It ships as a compact R8-shrunk universal ARM APK (**`cinistream-v52.apk`**, pre
 - **Zero-eMMC-Stall TV RAM-Direct Mode & Mobile Edge Cache (`MediaEdgeCache`):**
   - Android TV and low-RAM devices stream directly into ExoPlayer's heap-capped RAM buffer with zero synchronous eMMC disk writes.
   - Modern phones and tablets use an LRU-capped **128 MB** edge disk cache with a **128 KB** `CacheDataSink` (6× fewer flash write syscalls), bypassing manifests, subtitles, and local files.
-- **Fast `1.25s` TTFF, Up-Next Manifest Pre-Warming & Fast Retry (`FastStreamingLoadErrorHandlingPolicy`):** Tuned **`1.25s` playback start / `3.5s` rebuffer recovery** (keeping `20–45s` cushion & `12–40 MB` heap cap), smart initial bitrate estimates (`6 Mbps` TV Wi-Fi, `10 Mbps` phone Wi-Fi, `12 Mbps` Ethernet/5G), debounced origin + bounded `<= 64 KB` manifest pre-warming (`prewarmMediaManifest`) across Series/Collections, Up-Next countdowns, and external audio URLs, `500 ms` initial transient retry, and instant `C.TIME_UNSET` 4xx fail-fast for Multi-CDN failover.
+- **Retry and failover:** With another mirror available, two 5xx responses normally move playback to the next mirror. A 429 or a 503 with `Retry-After` can trigger immediate failover. A different HTTP client is not a retry strategy for an HTTP status code.
 
 ### Hybrid Hardware + Native FFmpeg 10-Bit Decoding & Frame-Drop Diagnostics
 - **Hybrid GPU + Native FFmpeg Pipeline (`NextRenderersFactory` & `SmartMediaCodecSelector`):**
-  - Hardware GPU decoding first with automatic zero-recreation failover to **NextLib native FFmpeg (`FfmpegVideoRenderer`)** supporting **10-bit HEVC (`Main 10`, 4K HDR10)**, 8-bit HEVC, H.264, VP8/VP9, and **AV1 (`dav1d`)**.
+  - Platform decoding first. NextLib FFmpeg video fallback is available on modern phones and non-low-RAM native x86_64 TVs. ARM TVs, low-RAM TVs and Android 10 or older use platform video decoders and a stationary surface. Actual codec and resolution support depends on the device.
   - Automatic exclusion of Qualcomm `.low_latency` WebRTC codecs (`c2.qti.hevc.decoder.low_latency`) on VOD streams, Dolby Vision → HEVC base-layer fallback, and native FFmpeg audio (**DTS, AC-3, E-AC-3, TrueHD, FLAC, ALAC, Opus, Vorbis, AAC**).
-  - Tolerant HLS TS extraction (`FLAG_ALLOW_NON_IDR_KEYFRAMES | FLAG_DETECT_ACCESS_UNITS`) and clean `surfaceResetToken` surface handoff between `MediaCodec` and `FfmpegVideoRenderer`.
+  - TS and HLS accept non-IDR keyframes. `FLAG_DETECT_ACCESS_UNITS` is enabled only for AVC that appears to lack access unit delimiters. A cold start waits for the video surface, with a bounded fallback for audio-only playback.
 - **Silent Video Freeze Auto-Recovery (`VideoFreezeWatchdog` — v1.47 / Overhauled v1.51):** Continuously verifies synced decoder counters (`videoDecoderCounters.ensureUpdated()` rendered & dropped counts) and `VideoFrameMetadataListener` callbacks against audio clock progress and buffer health—with strict false-positive guards (pauses, low-buffer network stalls, seeks, audio-only, background audio, and surface transitions). Catches **0-frame freezes**, **sub-2 fps stray-frame slideshows**, **drop-choked surfaces**, and **buffered decoder deadlocks** (stuck in `STATE_BUFFERING` for 6s while `>= 5s` is already buffered in RAM). Executes surface-safe **3-tier automatic recovery** (waiting 140 ms for fresh surface binding before resuming, never decoding into a null/placeholder surface) with forward keyframe hopping (`SeekParameters.NEXT_SYNC` + `+0.5s..+2.0s` VOD nudge so recovery never snaps backwards into the same corrupt GOP): (1) fast surface resync + next keyframe hop, (2) GPU-composed **`TextureView` fallback** (breaking Android TV `SurfaceView` HWC overlay deadlocks) + full renderer flush + edge-cache bypass, and (3) reliable blocklisting of the preserved hung HW decoder name (`lastKnownHwVideoDecoderName`) + seamless fallback to **Software / NextLib FFmpeg**. Resets its 4-attempt consecutive loop guard after 90 seconds of healthy playback or user seeks, and exposes 1-tap smart-escalating manual **Unfreeze Video** buttons in **More Options (`TracksSheet`)** and **Stats for Nerds**.
 - **Automatic Audio, Lip-Sync & Subtitle Drift Detector (`AutoSyncEngine`, `MkvSyncInspector`, `SpeechVadAudioProcessor`, `AutoSyncSection` — v1.49–v1.50):**
   - **MKV Container Header Auditor (`MkvSyncInspector`):** Range-fetches EBML/Matroska headers & tags (`Tracks`, `Tags`, `DefaultDuration`, `CodecDelay`, track durations) on HTTP/local `.mkv` files to detect `24.000 vs 23.976 fps` (+0.1%), `23.976 vs 24.000 fps`, and `25.000 PAL vs 23.976 fps` (+4.27%) drift plus container track length mismatches before playback even stalls.
@@ -60,11 +60,12 @@ It ships as a compact R8-shrunk universal ARM APK (**`cinistream-v52.apk`**, pre
 
 | Document | Description |
 | :--- | :--- |
-| [**Architecture & Codebase Guide**](docs/ARCHITECTURE.md) | Complete v1.51 MVVM architecture, v1.51 `VideoFreezeWatchdog` overhaul, HDR10/Dolby Vision SDR tone mapping (`HdrToneMappingEngine` + `HdrToneMapGlEffect`), TV multi-codec & ABR stability, modular player hosts (`PlayerVideoSurfaceHost`, `PlayerHudOverlays`, `PlayerSheetsHost`), v1.49–v1.50 `AutoSyncEngine`, v1.46 `SubtitlePlacementEngine`, v1.45 `VideoResizeEngine`, full 96-file module inventory, Room v4 + Keystore persistence, and state-frequency isolation. |
+| [**Builds and releases**](docs/RELEASE.md) | Preview and original-package APKs, verification, signing, CI and device checks. |
+| [**Architecture & Codebase Guide**](docs/ARCHITECTURE.md) | MVVM architecture, playback and recovery, modular UI hosts, Room and Keystore persistence. |
 | [**Decoder, Transport & Playback Engine**](docs/DECODER_AND_PLAYBACK_ENGINE.md) | Media3 `1.11.1`, Play Services Cronet HTTP/3 + `QuicThroughputWatchdog`, v1.51 `VideoFreezeWatchdog` & surface-safe 3-tier recovery, HDR10/Dolby Vision SDR tone mapping (`HdrToneMappingEngine` / `HdrToneMapGlEffect`) & TV multi-codec/ABR stabilization, v1.49–v1.50 `AutoSyncEngine` / `MkvSyncInspector` / `SpeechVadAudioProcessor`, v1.46 `SubtitlePlacementEngine`, v1.45 `VideoResizeEngine`, v1.40 `ParallelPrefetchEngine`, `NordLynxEngine` WireGuard + DoH, NextLib FFmpeg 10-bit, `FrameDropAnalyzer`, `AudioSyncMediaSource`, `ExternalAudioMediaSource`, Night Mode DSP, HLS subtitle transcoding, and 8×/4×→1× resumable offline downloads. |
 | [**Playlists, Live TV EPG, WebDAV & CDN Guide**](docs/PLAYLIST_AND_CDN_GUIDE.md) | Multi-JSON Movies, **Movie Collections (`eg-playlist-v2.json`)**, **Automatic External Audio URLs (`eg-playlist-v3.json`)** (online playback + mobile offline downloads), complete field alias reference, per-movie IMDb enrichment, 5-layer in-app CDN, M3U + XMLTV EPG format, Multi-Account WebDAV (TorBox/NAS) & Jellyfin streaming, and Phone-to-TV Web Remote / Wi-Fi Sync API. |
-| [**Memory Management & Android TV Optimization**](docs/MEMORY_AND_TV_OPTIMIZATION.md) | Zero-OOM engineering for 32-bit Android 9 TVs, v1.48 cold-launch safety & clean AGP v2 APK signing, bounded prefetch & heap budgets (`1.25s` TTFF / `3.5s` rebuffer + `4 MB` external audio lane), TV RAM-Direct mode, **14.15 MB** combined ARM64+ARMv7 R8 sideload APK sizing (`cinistream-v51.apk`), and 10-foot TV ergonomics (including GPU-matrix `TextureView` scaling, `SurfaceView` HWC deadlock escape, non-dimming TV Resize/Zoom & Subtitle Position bars). |
-| [**Testing & Troubleshooting Playbook**](docs/TESTING_AND_TROUBLESHOOTING.md) | Running all **233 unit & Robolectric tests across 31 suites** (including `HdrToneMappingEngineTest`, `TvMultiCodecStabilityTest`, `MainActivityLaunchTest`, `AutoSyncEngineTest`, and `VideoFreezeWatchdogTest`), interpreting every Stats for Nerds indicator (including Video Health, Auto-Sync & Audio Route), and troubleshooting HDR/Dolby Vision color tint, TV ABR oscillation, silent/slideshow video freezes, buffered decoder deadlocks, MKV/lip-sync drift, Wi-Fi buffering, QUIC throttling, frame drops, Android TV black bars, subtitle placement, HEVC 10-bit, external audio URLs, offline downloads, VPN, and WebDAV connections. |
+| [**Memory Management & Android TV Optimization**](docs/MEMORY_AND_TV_OPTIMIZATION.md) | TV prefetch and heap budgets, surfaces, scaling and D-pad ergonomics. Includes historical v1.51 sizing. |
+| [**Testing & Troubleshooting Playbook**](docs/TESTING_AND_TROUBLESHOOTING.md) | Run the unit and Robolectric tests, inspect Stats for Nerds and troubleshoot playback. |
 | [**Rust Migration Feasibility Audit**](docs/RUST_MIGRATION_FEASIBILITY.md) | Empirical audit of `erkamyaman/rust-anything` and Rust/JNI migration feasibility across all 96 Kotlin files (52,506 LOC), native binary breakdown of `cinistream-v51.apk`, `minSdk = 24` vs `MIN_API = 26` constraints, and future roadmap criteria. |
 
 ---
@@ -88,26 +89,26 @@ It ships as a compact R8-shrunk universal ARM APK (**`cinistream-v52.apk`**, pre
 ## Quick Start
 
 ### Requirements
-- **Android SDK:** `compileSdk = 36`, `targetSdk = 36`, `minSdk = 24` (Android 7.0+)
-- **JDK:** Java 17
+- **Android SDK:** `compileSdk = 36.1`, `targetSdk = 36`, `minSdk = 24` (Android 7.0+)
+- **JDK:** Java 21 recommended (Java 17 bytecode)
 - **Build Tool:** Gradle (Kotlin DSL)
 
 ### Build & Verify
 ```bash
-# Run all 233 unit & Robolectric Compose UI tests across 31 suites
-gradle :app:testDebugUnitTest
+# Run unit and Robolectric tests plus Android lint, from the repository root
+./gradlew :app:testDebugUnitTest :app:lintDebug
 
-# Build compact combined ARM64 + ARMv7 R8-shrunk sideload APK (14.15 MB)
-gradle :app:assembleSideload -x lintVitalSideload
+# Build and install a minified side-by-side preview on a connected device
+./gradlew :app:assemblePreview
+adb install -r app/build/outputs/apk/preview/app-preview.apk
 
-# Pre-packaged root APK (v1.51, arm64-v8a + armeabi-v7a, 14.15 MB) & sample v3 playlist:
-#   ./cinistream-v51.apk
-#   ./eg-playlist-v3.json
+# Build the original package (unsigned without the project signing file)
+./gradlew :app:assembleSideload
 ```
 
 ### Installing on Phone or Android TV
-1. Sideload **`cinistream-v51.apk`**, or build via AI Studio **Settings → Generate APK** if injecting `NORDVPN_ACCESS_TOKEN` via the AI Studio Secrets panel.
-2. Enable **Install Unknown Apps** for your file manager or sideloader and install.
+1. Install the Preview APK above. For an in-place update, use an original-package release signed with the matching certificate. Keep v1.53 installed if using Preview.
+2. Open **Samples → Offline demo** for a built-in 24 fps playback check. The other samples require internet access.
 3. **Optional — DNS & NordVPN:** Open **DNS & VPN** from the Home header to enable Cloudflare `1.1.1.1` DoH, connect any of **118+ NordVPN countries/cities** via embedded WireGuard NordLynx, or enable **Auto-VPN Failover**.
 
 ---
@@ -135,17 +136,18 @@ gradle :app:assembleSideload -x lintVitalSideload
 ```text
 .
 ├── README.md                          # Project overview, quick start & complete version history
-├── cinistream-v51.apk                 # Compact combined ARM64 + ARMv7 Phone & Android TV APK (v1.51, 14.15 MB)
+├── cinistream-v{51,52,53}.apk         # Historical binaries
 ├── eg-playlist.json                   # Sample unified Movie + Multi-Season Series + CDN playlist
 ├── eg-playlist-v2.json                # Sample Movies + Movie Collections (nested & flat-grouped) + Series playlist
 ├── eg-playlist-v3.json                # Sample v3 playlist with auto-loaded External Audio URLs (Movies, Collections & Series)
 ├── .env.example                       # Optional secret placeholder (NORDVPN_ACCESS_TOKEN)
 ├── docs/
-│   ├── ARCHITECTURE.md                # Full v1.51 MVVM architecture, pipeline & complete 96-file module inventory
+│   ├── RELEASE.md                     # Building, signing and verifying the APKs
+│   ├── ARCHITECTURE.md                # MVVM architecture and playback pipeline
 │   ├── DECODER_AND_PLAYBACK_ENGINE.md # Cronet HTTP/3, ParallelPrefetch, VideoFreezeWatchdog, HDR Tone Mapping, AutoSyncEngine, VideoResizeEngine, NordLynx, FFmpeg 10-bit, AudioSync & Downloads
 │   ├── PLAYLIST_AND_CDN_GUIDE.md      # Multi-JSON (v1–v3), Collections, Auto External Audio, M3U/XMLTV, WebDAV/Jellyfin, Web Remote & CDN
 │   ├── MEMORY_AND_TV_OPTIMIZATION.md  # Zero-OOM Android 9 TV engineering, v1.48 cold-launch safety, 14.15 MB R8 ARM APK sizing & 10-foot UI
-│   ├── TESTING_AND_TROUBLESHOOTING.md # 233-test suite (31 files), Stats for Nerds reference & issue playbooks
+│   ├── TESTING_AND_TROUBLESHOOTING.md # Stats for Nerds reference & issue playbooks
 │   └── RUST_MIGRATION_FEASIBILITY.md  # Deep audit of erkamyaman/rust-anything & Rust/JNI migration feasibility for CineStream v1.51
 ├── gradle/libs.versions.toml          # Version catalog (Media3 1.11.1, Cronet 18.1.1, NextLib, WireGuard, Room, KSP 2.3.6)
 └── app/src/
@@ -162,12 +164,15 @@ gradle :app:assembleSideload -x lintVitalSideload
     │       ├── remote/                    # LocalWebRemoteServer (LAN HTTP + Sync + load_audio) & QrCodeMatrixGenerator (2 files)
     │       ├── ui/                        # 35mm Screening Room theme, Home, Player, 26 player UI hosts/sheets/overlays (PlayerVideoSurfaceHost, PlayerHudOverlays, PlayerSheetsHost, Netflix transport, AudioQualitySheet, AutoSyncSection, SubtitlePositionPanel, TvResizeControlPanel) & TV utilities
     │       └── viewmodel/                 # CineStreamViewModel, MultiJsonPlaylistState, NetworkPrivacyState, V24UiStates (4 files)
-    └── test/java/com/example/             # 31 JVM unit & Robolectric Compose UI test suites (233 tests)
+    └── test/java/com/example/             # JVM unit & Robolectric Compose UI tests
 ```
 
 ---
 
 ## Version History Highlights
+
+- **v1.54:** URL correction and MPEG-TS playback fixes, native x86_64 codecs, offline sample, YouTube handoff, XMLTV refresh, stricter IMDb matching, faster mirror recovery and clearer audio and transport indicators.
+- **v1.53 (`cinistream-v53.apk`):** YouTube API integration and S3 storage configuration.
 
 - **v1.52 (`cinistream-v52.apk`):** **YouTube & YouTube Music Playlist Integration (`eg-playlist-v4.json`, `YouTubeUrlParser`, `YouTubeMetadataClient`, `YouTubePlayerSurfaceHost`, `EpisodeSortEngine`, `YouTubePlaybackQueueEngine`)**.
   - **Backward-Compatible `eg-playlist-v4.json`:** Added full support for individual YouTube videos, auto-loaded YouTube playlists, individual YouTube Music tracks, auto-loaded YouTube Music playlists, multi-season YouTube series, manually grouped YouTube URL arrays, combined `watch?v=&list=` links (via JSON `importMode` or interactive user prompt), and mixed v3+v4 catalogs—keeping `eg-playlist-v3.json` 100% intact.

@@ -33,7 +33,6 @@ import androidx.media3.exoplayer.SeekParameters
 import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
-import androidx.media3.exoplayer.hls.DefaultHlsExtractorFactory
 import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
@@ -46,12 +45,9 @@ import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.exoplayer.upstream.DefaultAllocator
 import androidx.media3.exoplayer.upstream.DefaultBandwidthMeter
 import androidx.media3.exoplayer.video.MediaCodecVideoRenderer
-import androidx.media3.exoplayer.video.PlaybackVideoGraphWrapper
+import androidx.media3.exoplayer.video.VideoSink
 import androidx.media3.exoplayer.video.VideoFrameMetadataListener
-import androidx.media3.exoplayer.video.VideoFrameReleaseControl
 import androidx.media3.exoplayer.video.VideoRendererEventListener
-import androidx.media3.extractor.DefaultExtractorsFactory
-import androidx.media3.extractor.ts.DefaultTsPayloadReaderFactory
 import com.example.CineStreamApplication
 import com.example.model.ExternalAudioTrack
 import com.example.model.ExternalSubtitle
@@ -267,7 +263,8 @@ class CinePlayerManager(context: Context) {
             transportModeProvider = { preferredTransportMode },
             cronetDemotedProvider = { quicWatchdog.isDemoted },
             forceOkHttpProvider = {
-                fastDnsResolver.privateDnsMode != PrivateDnsMode.SYSTEM ||
+                activeMediaUri?.startsWith("http://", ignoreCase = true) == true ||
+                    fastDnsResolver.privateDnsMode != PrivateDnsMode.SYSTEM ||
                     socksProxyManager.isProxyActive ||
                     hasAuthorizationHeader()
             }
@@ -299,18 +296,11 @@ class CinePlayerManager(context: Context) {
 
     private val loadErrorHandlingPolicy = FastStreamingLoadErrorHandlingPolicy()
 
-    // Tolerant TS flags fix FFmpeg-muxed HEVC/H.264 HLS streams with CRA/BLA non-IDR keyframes
-    private val tolerantTsFlags: Int =
-        DefaultTsPayloadReaderFactory.FLAG_ALLOW_NON_IDR_KEYFRAMES or
-            DefaultTsPayloadReaderFactory.FLAG_DETECT_ACCESS_UNITS
-
-    private val extractorsFactory = DefaultExtractorsFactory()
-        .setConstantBitrateSeekingEnabled(true)
-        .setTsExtractorFlags(tolerantTsFlags)
+    private val extractorsFactory = StreamExtractorsFactory()
 
     private val hlsMediaSourceFactory = HlsMediaSource.Factory(smartEdgeDataSourceFactory)
         .setExtractorFactory(
-            DefaultHlsExtractorFactory(tolerantTsFlags, true)
+            StreamHlsExtractors()
                 .experimentalParseSubtitlesDuringExtraction(true)
         )
         .setLoadErrorHandlingPolicy(loadErrorHandlingPolicy)
@@ -330,7 +320,7 @@ class CinePlayerManager(context: Context) {
         externalAudioPrefetchManager.createDataSourceFactory()
 
     private val externalAudioHlsFactory = HlsMediaSource.Factory(externalAudioPrefetchedDataSourceFactory)
-        .setExtractorFactory(DefaultHlsExtractorFactory(tolerantTsFlags, true))
+        .setExtractorFactory(StreamHlsExtractors())
         .setLoadErrorHandlingPolicy(loadErrorHandlingPolicy)
         .setAllowChunklessPreparation(true)
 
@@ -368,11 +358,14 @@ class CinePlayerManager(context: Context) {
     // SDR ladders on non-DV displays and TVs while leaving 4K HEVC `orig` available manually.
     private val displayHdrProfile: DisplayHdrProfile = DisplayHdrProfile.probe(appContext)
 
-    // Stationary SurfaceView policy: Android TVs and legacy API <= 29 chipsets (Amlogic/MediaTek/
-    // Realtek OMX) throw fatal `ACodec: cannot change usage from 0x402933 to 0x402b00` crashes on
-    // live SurfaceView <-> TextureView swaps or rapid surface detach/recreate churn.
-    private val useStationarySurfacePolicy: Boolean =
-        isTelevisionDevice || Build.VERSION.SDK_INT <= Build.VERSION_CODES.Q
+    // ARM TV and legacy OMX drivers cannot reliably swap a live SurfaceView between
+    // MediaCodec and FFmpeg. Only offer native video when we can rebind a fresh surface.
+    private val useStationarySurfacePolicy = !MultiCodecAbrPolicy.shouldRegisterFfmpegVideoRenderer(
+        isTelevisionDevice = isTelevisionDevice,
+        useStationarySurfacePolicy = Build.VERSION.SDK_INT <= Build.VERSION_CODES.Q ||
+            (isTelevisionDevice && appContext.getSystemService(ActivityManager::class.java)?.isLowRamDevice == true),
+        nativeX64 = Build.SUPPORTED_ABIS.firstOrNull() == "x86_64" && android.os.Process.is64Bit()
+    )
 
     // TV-aware strict codec-family ABR & Stereo audio track selector:
     // - Disables MixedMimeType and NonSeamless ABR globally so manifests mixing H.264 360p-1080p
@@ -435,6 +428,8 @@ class CinePlayerManager(context: Context) {
         isTvOrStationarySurface = useStationarySurfacePolicy
     )
     private val renderedFrameCallbackCount = AtomicLong(0L)
+    private var renderedFirstFrame = false
+    private var lastFrameReportMs = 0L
     @Volatile private var isVideoSurfaceBackgrounded: Boolean = false
 
     // Thread-safe position snapshot for lock-free AudioProcessor speech-VAD timeline
@@ -485,15 +480,13 @@ class CinePlayerManager(context: Context) {
     private var autoSwFallbackAttempted: Boolean = false
     private var autoHwFallbackAttempted: Boolean = false
 
-    // Native FFmpeg video decoding is disabled on Android TVs (where SurfaceView BufferQueue
-    // conflicts `cur=1 req=2` crash FfmpegVideoRenderer and 32-bit TV CPUs cannot decode HD in SW),
-    // while FfmpegAudioRenderer remains active everywhere for DTS/AC-3/E-AC-3/TrueHD/FLAC audio.
     val isFfmpegExtensionAvailable: Boolean =
-        MultiCodecAbrPolicy.shouldRegisterFfmpegVideoRenderer(
-            isTelevisionDevice = isTelevisionDevice,
-            useStationarySurfacePolicy = useStationarySurfacePolicy
-        ) &&
-            runCatching { FfmpegLibrary.isAvailable() }.getOrDefault(false)
+        !useStationarySurfacePolicy && runCatching { FfmpegLibrary.isAvailable() }.getOrDefault(false)
+
+    // Both Goldfish and c2.android produced intermittent black AVC buffers on this emulator.
+    // Start on the final output surface; changing surfaces after the first frame also flashes.
+    private val useEmulatorAvcWorkaround = isFfmpegExtensionAvailable && !isTelevisionDevice &&
+        Build.VERSION.SDK_INT == 35 && Build.HARDWARE == "ranchu"
 
     private val smartMediaCodecSelector = SmartMediaCodecSelector(
         modeProvider = { effectiveDecoderMode },
@@ -502,6 +495,7 @@ class CinePlayerManager(context: Context) {
             isFfmpegExtensionAvailable && effectiveDecoderMode == VideoDecoderMode.SOFTWARE
         },
         hasFfmpegFallbackProvider = { isFfmpegExtensionAvailable },
+        useEmulatorAvcWorkaround = useEmulatorAvcWorkaround,
         preferHevcForDolbyVisionProvider = {
             hdrToneMappingMode == HdrToneMappingMode.DV_FIX_ONLY ||
                 hdrToneMappingMode == HdrToneMappingMode.FORCE_SDR ||
@@ -569,22 +563,14 @@ class CinePlayerManager(context: Context) {
                 allowedVideoJoiningTimeMs,
                 out
             )
-            // On Android TV, remove NextLib's FfmpegVideoRenderer from the video renderer list so
-            // hardware MediaCodecVideoRenderer (OMX.amlogic / MediaTek / Realtek) ALWAYS runs first
-            // and FfmpegVideoRenderer can never hijack a SurfaceView with `connect: already connected (cur=1 req=2)`.
-            // FfmpegAudioRenderer is still built by NextRenderersFactory.buildAudioRenderers for DTS/AC-3/TrueHD!
-            if (!MultiCodecAbrPolicy.shouldRegisterFfmpegVideoRenderer(
-                    isTelevisionDevice = isTelevisionDevice,
-                    useStationarySurfacePolicy = useStationarySurfacePolicy
-                )
-            ) {
+            // Keep the stationary surface owned by MediaCodec. This does not affect audio.
+            if (!isFfmpegExtensionAvailable) {
                 out.removeAll { it !is MediaCodecVideoRenderer }
             }
             // Replace platform MediaCodecVideoRenderer at index 0 across ALL Android API levels (24+)
             // with an HDR-aware subclass that:
-            // 1. Configures PlaybackVideoGraphWrapper with isInputSdrToneMapped = true so Media3
-            //    always uses universal GLES2 samplerExternalOES (never crashing on missing
-            //    GL_EXT_YUV_target and never corrupting DV P5 IPTPQc2 or double-tone-mapping).
+            // 1. Describes SDR output to the effects sink only when CineStream or the codec
+            //    handles tone mapping. Keep the original format for passthrough and decoding.
             // 2. Configures MediaFormat for deterministic DV P5 Full-Range BT.709 or Android 12+ HW SDR.
             // 3. Verifies actual MediaCodec output color standard/transfer so if an SoC ignores
             //    KEY_COLOR_TRANSFER_REQUEST, CineStream auto-falls back to our GPU shader.
@@ -598,15 +584,16 @@ class CinePlayerManager(context: Context) {
                     .setEventListener(eventListener)
                     .setMaxDroppedFramesToNotify(MAX_DROPPED_VIDEO_FRAME_COUNT_TO_NOTIFY)
                 val hdrAwareRenderer = object : MediaCodecVideoRenderer(hdrAwareBuilder) {
-                    override fun createPlaybackVideoGraphWrapper(
-                        context: Context,
-                        videoFrameReleaseControl: VideoFrameReleaseControl
-                    ): PlaybackVideoGraphWrapper {
+                    override fun changeVideoSinkInputStream(
+                        videoSink: VideoSink, inputType: Int, format: Format, orientationDegrees: Int
+                    ) {
                         isVideoSinkCreatedOnRenderer = true
-                        return super.createPlaybackVideoGraphWrapper(context, videoFrameReleaseControl).apply {
-                            setIsInputSdrToneMapped(true)
-                            setRequestOpenGlToneMapping(false)
-                        }
+                        val pipeline = activeHdrPipeline
+                        val sinkFormat = if (pipeline.usesGpuShader ||
+                            pipeline == HdrToneMappingPipeline.MEDIACODEC_HW_TONEMAP
+                        ) format.buildUpon().setColorInfo(androidx.media3.common.ColorInfo.SDR_BT709_LIMITED).build()
+                        else format
+                        super.changeVideoSinkInputStream(videoSink, inputType, sinkFormat, orientationDegrees)
                     }
 
                     override fun getMediaFormat(
@@ -758,7 +745,7 @@ class CinePlayerManager(context: Context) {
     private var pendingAutoSelectAudioId: String? = null
 
     // Live telemetry & Multi-CDN failover state
-    private var activeMediaUri: String? = null
+    @Volatile private var activeMediaUri: String? = null
     private var activeMediaFormat: StreamFormat = StreamFormat.AUTO
     private var activeMediaIsLocal: Boolean = false
     private var candidateUrls: List<String> = emptyList()
@@ -772,6 +759,7 @@ class CinePlayerManager(context: Context) {
     private var lastAutoSelectSubtitleId: String? = null
     private var lastLoadedExternalAudios: List<ExternalAudioTrack> = emptyList()
     private var lastAutoSelectAudioId: String? = null
+    val selectedExternalAudioId: String? get() = lastAutoSelectAudioId
     private var lastRequestedStartPosMs: Long = 0L
     private var lastAutoPlay: Boolean = true
 
@@ -823,7 +811,35 @@ class CinePlayerManager(context: Context) {
     private val networkHistory = ArrayDeque<Float>(SPARKLINE_HISTORY_SIZE + 1)
     private val bufferHistory = ArrayDeque<Float>(SPARKLINE_HISTORY_SIZE + 1)
 
+    // On a cold VIEW launch the decoder can start on a placeholder before Compose attaches
+    // the real output. Some codecs then report rendered buffers but present only black frames.
+    // Prepare on the first sized surface, with a bounded fallback for audio-only/background use.
+    private var waitingForSurface = false
+    private val prepareFallback = Runnable { prepareIfWaiting() }
+
+    private fun cancelDeferredPrepare() {
+        waitingForSurface = false
+        mainHandler.removeCallbacks(prepareFallback)
+    }
+
+    private fun prepareIfWaiting() {
+        if (!waitingForSurface) return
+        cancelDeferredPrepare()
+        if (player.mediaItemCount > 0) player.prepare()
+    }
+
     private val listener = object : Player.Listener {
+        override fun onSurfaceSizeChanged(width: Int, height: Int) {
+            if (width > 0 && height > 0) prepareIfWaiting()
+        }
+
+        override fun onRenderedFirstFrame() {
+            renderedFirstFrame = true
+            if (com.example.BuildConfig.BUILD_TYPE == "preview") {
+                android.util.Log.i("CineFrames", "First frame rendered")
+            }
+        }
+
         override fun onIsPlayingChanged(isPlaying: Boolean) {
             _state.update { it.copy(isPlaying = isPlaying) }
         }
@@ -855,7 +871,7 @@ class CinePlayerManager(context: Context) {
                             httpDataSourceFactory.isUsingCronet() &&
                             quicWatchdog.recordRebufferStall(currentBps)
                         ) {
-                            triggerAutoHttp2Recovery("Slow HTTP/3 QUIC stalled → Switched to HTTP/2 TCP")
+                            triggerAutoHttp2Recovery("Stream stalled → Switched to OkHttp")
                             return
                         }
                         if (!activeMediaIsLocal) {
@@ -913,7 +929,6 @@ class CinePlayerManager(context: Context) {
             val targetAudioId = pendingAutoSelectAudioId
             if (targetAudioId != null) {
                 val match = _state.value.audioTracks.firstOrNull { it.externalAudioId == targetAudioId }
-                    ?: _state.value.audioTracks.lastOrNull { it.isExternal }
                 if (match != null) {
                     pendingAutoSelectAudioId = null
                     selectAudioTrack(match)
@@ -1105,8 +1120,13 @@ class CinePlayerManager(context: Context) {
                 }
             }
 
-            // 2A. Automatic HTTP/3 QUIC error demotion -> retry immediately over HTTP/2 TCP
+            // 2A. Try a different transport only on connection errors without another mirror.
             if (isRecoverableCdnError(error) &&
+                !loadErrorHandlingPolicy.hasNextMirror &&
+                error.errorCode != PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS &&
+                generateSequence<Throwable>(error) { it.cause }.none {
+                    it is androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException
+                } &&
                 httpDataSourceFactory.isUsingCronet() &&
                 preferredTransportMode == NetworkTransportMode.AUTO &&
                 quicWatchdog.forceDemote()
@@ -1116,7 +1136,7 @@ class CinePlayerManager(context: Context) {
                 if (!targetUrl.isNullOrBlank()) {
                     parallelPrefetchManager.clearMemoryOnly()
                     externalAudioPrefetchManager.clearMemoryOnly()
-                    onTransportAutoFallback?.invoke("HTTP/3 QUIC error → Switched to HTTP/2 TCP")
+                    onTransportAutoFallback?.invoke("Connection error → Switched to OkHttp")
                     prepareResolvedUrl(
                         targetUrl = targetUrl,
                         format = activeMediaFormat,
@@ -1232,7 +1252,7 @@ class CinePlayerManager(context: Context) {
                 httpDataSourceFactory.isUsingCronet() &&
                 quicWatchdog.recordNetworkSample(bitrateEstimate, totalBytesLoaded)
             ) {
-                triggerAutoHttp2Recovery("Slow HTTP/3 QUIC detected → Switched to HTTP/2 TCP")
+                triggerAutoHttp2Recovery("Slow connection → Switched to OkHttp")
             }
         }
 
@@ -1253,7 +1273,7 @@ class CinePlayerManager(context: Context) {
                 httpDataSourceFactory.isUsingCronet() &&
                 quicWatchdog.recordCompletedSegment(loadEventInfo.bytesLoaded, loadEventInfo.loadDurationMs)
             ) {
-                triggerAutoHttp2Recovery("Slow HTTP/3 QUIC detected → Switched to HTTP/2 TCP")
+                triggerAutoHttp2Recovery("Slow connection → Switched to OkHttp")
             }
         }
 
@@ -1264,6 +1284,7 @@ class CinePlayerManager(context: Context) {
             initializationDurationMs: Long
         ) {
             activeVideoDecoderName = decoderName
+            if (com.example.BuildConfig.BUILD_TYPE == "preview") android.util.Log.i("CineFrames", "decoder=$decoderName")
             if (decoderName.isNotBlank() && !DecoderFallbackHelper.isSoftwareCodecName(decoderName)) {
                 lastKnownHwVideoDecoderName = decoderName
             }
@@ -1391,11 +1412,11 @@ class CinePlayerManager(context: Context) {
         _state.update {
             it.copy(
                 videoFreezeRecoveryCount = 0,
-                forceTextureView = false,
+                forceTextureView = useEmulatorAvcWorkaround && preferredDecoderMode == VideoDecoderMode.AUTO,
                 hdrToneMappingState = currentHdrToneMappingState()
             )
         }
-        resetAutoSyncForMedia(initialUrl = initialUrl, headers = headers, startPosMs = startPositionMs)
+        resetAutoSyncForMedia(initialUrl = initialUrl, headers = headers, startPosMs = startPositionMs, format = format)
         player.trackSelectionParameters = player.trackSelectionParameters
             .buildUpon()
             .clearOverridesOfType(C.TRACK_TYPE_VIDEO)
@@ -1728,8 +1749,8 @@ class CinePlayerManager(context: Context) {
         val wasPlaying = player.playWhenReady || _state.value.isPlaying || lastAutoPlay
 
         player.playWhenReady = false
-        player.clearVideoSurface()
         player.stop()
+        player.clearVideoSurface()
         player.clearMediaItems()
         allocator.trim()
         onSurfaceBackendCommit()
@@ -2257,6 +2278,10 @@ class CinePlayerManager(context: Context) {
     ) {
         pendingAutoSelectSubtitleId = autoSelectSubtitleId
         pendingAutoSelectAudioId = autoSelectAudioId
+        renderedFirstFrame = false
+        lastFrameReportMs = 0L
+        loadErrorHandlingPolicy.hasNextMirror = activeMirrorIndex + 1 < candidateUrls.size
+        httpDataSourceFactory.observations.reset(targetUrl)
         lastRequestedStartPosMs = startPositionMs.coerceAtLeast(0L)
         if (resetSessionCounters) {
             resetStatsSession(targetUrl, format)
@@ -2321,10 +2346,10 @@ class CinePlayerManager(context: Context) {
             // Stop and release MediaCodec / FFmpeg cleanly and trim 64 KB heap segments.
             // Under stationary SurfaceView policy (TV / API <= 29), keep the healthy SurfaceView
             // attached without bumping surfaceResetToken so OMX never sees live BufferQueue churn.
+            player.stop()
             if (!useStationarySurfacePolicy) {
                 player.clearVideoSurface()
             }
-            player.stop()
             player.clearMediaItems()
             allocator.trim()
             _state.update {
@@ -2420,8 +2445,15 @@ class CinePlayerManager(context: Context) {
             }
         }
         cancelPendingAudioDelayRealign()
+        cancelDeferredPrepare()
         player.setMediaSource(finalMediaSource, effectiveStartMs)
-        player.prepare()
+        val surface = player.surfaceSize
+        if ((surface.width > 0 && surface.height > 0) || isVideoSurfaceBackgrounded) {
+            player.prepare()
+        } else {
+            waitingForSurface = true
+            mainHandler.postDelayed(prepareFallback, 1_500L)
+        }
         setVolumePercent(_state.value.volumePercent)
         player.playWhenReady = autoPlay
     }
@@ -2493,7 +2525,7 @@ class CinePlayerManager(context: Context) {
             cdnFailoverCount = cdnFailoverCount,
             diskCacheUsedBytes = MediaEdgeCache.usedBytes(),
             diskCacheMaxBytes = MediaEdgeCache.maxBytes(),
-            networkTransportLabel = httpDataSourceFactory.activeTransportLabel(),
+            networkTransportLabel = if (activeMediaIsLocal) "Local" else httpDataSourceFactory.activeTransportLabel(),
             isRamDirectCacheMode = isRamDirectCacheMode,
             prefetchDepth = prefetchSnapshot.activeDepth,
             prefetchHitRatePercent = prefetchSnapshot.hitRatePercent,
@@ -2544,6 +2576,10 @@ class CinePlayerManager(context: Context) {
                 droppedFramesCount.get()
             )
             val callbackFrames = renderedFrameCallbackCount.get()
+            if (com.example.BuildConfig.BUILD_TYPE == "preview" && nowElapsed - lastFrameReportMs >= 3_000L) {
+                lastFrameReportMs = nowElapsed
+                android.util.Log.i("CineFrames", "first=$renderedFirstFrame buffers=$decoderRendered callbacks=$callbackFrames position=$pos")
+            }
             val canFallbackToSoftware = preferredDecoderMode != VideoDecoderMode.HARDWARE &&
                 effectiveDecoderMode != VideoDecoderMode.SOFTWARE
             val freezeEval = videoFreezeWatchdog.evaluate(
@@ -2692,6 +2728,8 @@ class CinePlayerManager(context: Context) {
             audioSampleRateHz = audioFmt?.sampleRate?.takeIf { it > 0 } ?: 0,
             audioBitrateBps = audioFmt?.bitrate?.takeIf { it > 0 } ?: 0,
             droppedFrames = fdSnap.totalDropped,
+            renderedBuffers = player.videoDecoderCounters?.renderedOutputBufferCount ?: 0,
+            renderedFirstFrame = renderedFirstFrame,
             liveDroppedFramesPerSec = fdSnap.liveDropsPerSec,
             steadyDroppedFrames = fdSnap.steadyDropped,
             seekJoinDroppedFrames = fdSnap.seekJoinDropped,
@@ -2702,7 +2740,7 @@ class CinePlayerManager(context: Context) {
             cdnFailoverCount = cdnFailoverCount,
             diskCacheUsedBytes = MediaEdgeCache.usedBytes(),
             diskCacheMaxBytes = MediaEdgeCache.maxBytes(),
-            networkTransportLabel = httpDataSourceFactory.activeTransportLabel(),
+            networkTransportLabel = if (activeMediaIsLocal) "Local" else httpDataSourceFactory.activeTransportLabel(),
             isRamDirectCacheMode = isRamDirectCacheMode,
             prefetchDepth = prefetchSnapshot.activeDepth,
             prefetchHitRatePercent = prefetchSnapshot.hitRatePercent,
@@ -2734,7 +2772,9 @@ class CinePlayerManager(context: Context) {
      * and releases native audio DSP effects before navigating back to HomeScreen.
      */
     fun stopAndTrimBuffers() {
+        cancelDeferredPrepare()
         cancelPendingAudioDelayRealign()
+        cancelPendingSurfaceRecovery()
         mkvInspectJob?.cancel()
         mkvInspectJob = null
         speechVadAudioProcessor.captureEnabled = false
@@ -2746,8 +2786,9 @@ class CinePlayerManager(context: Context) {
         player.playWhenReady = false
         detachVideoFrameMetadataListenerIfNeeded()
         applyVideoEffectsForPipeline(HdrToneMappingPipeline.PASSTHROUGH)
-        player.clearVideoSurface()
+        // Stop the decoder before detaching its output, including the native software renderer.
         player.stop()
+        player.clearVideoSurface()
         player.clearMediaItems()
         allocator.trim()
         volumeBooster.release()
@@ -2989,7 +3030,8 @@ class CinePlayerManager(context: Context) {
     private fun resetAutoSyncForMedia(
         initialUrl: String,
         headers: Map<String, String>,
-        startPosMs: Long
+        startPosMs: Long,
+        format: StreamFormat = activeMediaFormat
     ) {
         lastAutoSyncMediaUrl = initialUrl
         lastAutoSyncMediaHeaders = headers
@@ -3014,11 +3056,11 @@ class CinePlayerManager(context: Context) {
             currentPositionMs = startPosMs,
             nowMs = SystemClock.elapsedRealtime()
         )
-        // Inspect MKV/WebM container track durations & FPS in the background (128 KB head+tail peek)
-        if (MkvSyncInspector.isCandidateMkvUri(initialUrl) ||
-            initialUrl.startsWith("http://", ignoreCase = true) ||
-            initialUrl.startsWith("https://", ignoreCase = true) ||
-            initialUrl.startsWith("file://", ignoreCase = true)
+        // Keep the bounded EBML sniff for unidentified links, but don't compete with startup
+        // (or independently retry an unavailable origin) for known MP4 and manifest inputs.
+        val container = if (format == StreamFormat.AUTO) MediaFormatDetector.detectFormat(initialUrl) else format
+        if (container == StreamFormat.AUTO || container == StreamFormat.MKV || container == StreamFormat.WEBM ||
+            MkvSyncInspector.isCandidateMkvUri(initialUrl)
         ) {
             mkvInspectJob = syncScope.launch {
                 val audit = MkvSyncInspector.inspectUri(initialUrl, headers)
@@ -3155,6 +3197,8 @@ class CinePlayerManager(context: Context) {
 
     fun selectAudioTrack(option: TrackOption) {
         val group = currentTracks.groups.getOrNull(option.groupIndex) ?: return
+        lastAutoSelectAudioId = option.externalAudioId
+        pendingAutoSelectAudioId = null
         player.trackSelectionParameters = player.trackSelectionParameters
             .buildUpon()
             .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
@@ -3182,6 +3226,7 @@ class CinePlayerManager(context: Context) {
     }
 
     fun release() {
+        cancelDeferredPrepare()
         cancelPendingAudioDelayRealign()
         cancelPendingSurfaceRecovery()
         mkvInspectJob?.cancel()
@@ -3194,11 +3239,12 @@ class CinePlayerManager(context: Context) {
         detachVideoFrameMetadataListenerIfNeeded()
         player.removeAnalyticsListener(analyticsListener)
         player.removeListener(listener)
-        player.clearVideoSurface()
         player.stop()
+        player.clearVideoSurface()
         player.clearMediaItems()
         allocator.trim()
         player.release()
+        httpDataSourceFactory.release()
     }
 
     private fun refreshTrackList(tracks: Tracks) {
@@ -3252,7 +3298,7 @@ class CinePlayerManager(context: Context) {
                             ?: "Audio Track ${audioList.size + 1}"
                         val detail = buildString {
                             if (isExternal) {
-                                append("External URL")
+                                append("External audio")
                             }
                             format.channelCount.takeIf { it > 0 }?.let { ch ->
                                 if (isNotEmpty()) append(" · ")

@@ -625,6 +625,7 @@ private fun CineStreamApp(
                 onRemoveExternalAudio = viewModel::removeExternalAudioFromPlayer,
                 onDismissExternalAudioError = viewModel::clearExternalAudioError,
                 onRetryFormat = viewModel::retryWithFormat,
+                onPlayOfflineDemo = { viewModel.playSampleStream(com.example.model.SampleStreamsCatalog.offlineDemo) },
                 onSelectM3uEntry = viewModel::playM3uEntry,
                 onSelectJsonItem = viewModel::playJsonPlaylistItem,
                 onSelectJsonPlaylist = viewModel::selectJsonPlaylist,
@@ -697,7 +698,6 @@ private fun CineStreamApp(
                 onClearSecondarySubtitle = viewModel::clearSecondarySubtitle,
                 epgState = epgState,
                 onLoadEpgUrl = { url -> viewModel.loadEpgFromUrl(url) },
-                resolveChannelEpg = { entry -> viewModel.resolveEpgForChannel(entry) },
                 favoriteMediaKeys = favoriteMediaKeys,
                 onToggleFavoriteM3uEntry = viewModel::toggleFavoriteM3uEntry,
                 channelZapBanner = channelZapBanner,
@@ -729,7 +729,6 @@ private fun CineStreamApp(
                 onSelectEntry = viewModel::playM3uEntry,
                 epgState = epgState,
                 onLoadEpgUrl = { url -> viewModel.loadEpgFromUrl(url) },
-                resolveChannelEpg = { entry -> viewModel.resolveEpgForChannel(entry) },
                 favoriteMediaKeys = favKeys,
                 onToggleFavoriteEntry = viewModel::toggleFavoriteM3uEntry
             )

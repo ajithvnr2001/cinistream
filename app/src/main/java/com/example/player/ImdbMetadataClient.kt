@@ -39,18 +39,21 @@ class ImdbMetadataClient(
     suspend fun lookup(
         imdbId: String? = null,
         titleQuery: String? = null,
-        releaseYear: String? = null
+        releaseYear: String? = null,
+        isSeries: Boolean = false
     ): ImdbMovieInfo? = withContext(Dispatchers.IO) {
         val cleanId = extractImdbId(imdbId)
         val cleanQuery = cleanTitleForSearch(titleQuery)
 
-        val cacheKey = cleanId ?: cleanQuery.lowercase(Locale.ROOT)
-        if (cacheKey.isBlank()) return@withContext null
+        if (cleanId == null && cleanQuery.isBlank()) return@withContext null
+        val year = releaseYear?.trim()?.takeIf { it.isNotBlank() }
+            ?: Regex("""\(((?:19|20)\d{2})\)""").find(titleQuery.orEmpty())?.groupValues?.get(1)
+        val cacheKey = cleanId ?: "query:${normalizeTitle(cleanQuery)}:$year:$isSeries"
         cache[cacheKey]?.let { return@withContext it }
 
         // 1. Fast CDN suggestion lookup (works by exact tt-ID or movie title)
         val suggestionQuery = cleanId ?: cleanQuery
-        var info = fetchFromImdbSuggestion(suggestionQuery, expectedImdbId = cleanId, preferredYear = releaseYear)
+        var info = fetchFromImdbSuggestion(suggestionQuery, cleanId, year, isSeries)
 
         // 2. If we resolved an IMDb ID, enrich with rating/plot from IMDb title page JSON-LD (best-effort)
         val targetId = cleanId ?: info?.imdbId
@@ -84,7 +87,8 @@ class ImdbMetadataClient(
     private fun fetchFromImdbSuggestion(
         query: String,
         expectedImdbId: String?,
-        preferredYear: String?
+        preferredYear: String?,
+        isSeries: Boolean
     ): ImdbMovieInfo? {
         if (query.isBlank()) return null
         val slug = query.trim()
@@ -110,7 +114,7 @@ class ImdbMetadataClient(
                 source.request(262_144L)
                 val toRead = minOf(source.buffer.size, 262_144L)
                 val bodyText = source.readByteArray(toRead).toString(Charsets.UTF_8)
-                parseSuggestionJson(bodyText, expectedImdbId, preferredYear)
+                parseSuggestionJson(bodyText, expectedImdbId, preferredYear, query, isSeries)
             }
         }.getOrNull()
     }
@@ -118,21 +122,39 @@ class ImdbMetadataClient(
     internal fun parseSuggestionJson(
         jsonString: String,
         expectedImdbId: String? = null,
-        preferredYear: String? = null
+        preferredYear: String? = null,
+        titleQuery: String? = null,
+        isSeries: Boolean = false
     ): ImdbMovieInfo? {
         val root = runCatching { JSONObject(jsonString) }.getOrNull() ?: return null
         val items = root.optJSONArray("d") ?: return null
         if (items.length() == 0) return null
 
+        val wantedTitle = normalizeTitle(titleQuery.orEmpty())
         val candidates = mutableListOf<ImdbMovieInfo>()
         for (i in 0 until items.length()) {
             val obj = items.optJSONObject(i) ?: continue
             val id = obj.optString("id").trim()
-            if (!id.startsWith("tt")) continue
+            if (!IMDB_ID_REGEX.matches(id)) continue
             val title = obj.optString("l").trim()
             if (title.isBlank()) continue
 
             val year = obj.optInt("y", 0).takeIf { it > 1880 }?.toString()
+            if (expectedImdbId != null) {
+                if (!id.equals(expectedImdbId, ignoreCase = true)) continue
+            } else {
+                if (wantedTitle.isBlank() || normalizeTitle(title) != wantedTitle) continue
+                if (!preferredYear.isNullOrBlank() && year != preferredYear) continue
+                val kind = normalizeTitle(obj.optString("qid").ifBlank { obj.optString("q") })
+                // Some responses omit both kind fields. Only an exact title AND year can
+                // identify a movie in that case. Never infer a series from a film suggestion.
+                val matchingKind = when {
+                    isSeries -> kind in setOf("tvseries", "tvminiseries", "series")
+                    kind.isEmpty() -> year != null && year == preferredYear
+                    else -> kind in setOf("movie", "feature", "tvmovie", "short", "video")
+                }
+                if (!matchingKind) continue
+            }
             val cast = obj.optString("s").trim().takeIf { it.isNotBlank() }
             val poster = obj.optJSONObject("i")?.optString("imageUrl")?.trim()
                 ?.takeIf { it.startsWith("http://") || it.startsWith("https://") }
@@ -147,15 +169,8 @@ class ImdbMetadataClient(
                 )
             )
         }
-        if (candidates.isEmpty()) return null
-
-        if (expectedImdbId != null) {
-            candidates.firstOrNull { it.imdbId.equals(expectedImdbId, ignoreCase = true) }?.let { return it }
-        }
-        if (!preferredYear.isNullOrBlank()) {
-            candidates.firstOrNull { it.year == preferredYear && !it.posterUrl.isNullOrBlank() }?.let { return it }
-        }
-        return candidates.firstOrNull { !it.posterUrl.isNullOrBlank() } ?: candidates.first()
+        // Do not choose a remake or unrelated title just because it has a poster.
+        return candidates.distinctBy { it.imdbId }.singleOrNull()
     }
 
     private fun fetchTitleJsonLd(imdbId: String): ImdbMovieInfo? {
@@ -232,6 +247,7 @@ class ImdbMetadataClient(
             "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
 
         private val IMDB_ID_REGEX = Regex("""\b(tt\d{6,10})\b""", RegexOption.IGNORE_CASE)
+        private fun normalizeTitle(value: String) = value.lowercase(Locale.ROOT).filter { it.isLetterOrDigit() }
         private val JSON_LD_REGEX = Regex(
             """<script[^>]*type=["']application/ld\+json["'][^>]*>(.*?)</script>""",
             setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE)

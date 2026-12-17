@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.VolumeOff
@@ -66,12 +67,15 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
@@ -98,6 +102,7 @@ import com.example.player.VideoDecoderMode
 import com.example.player.VideoResizeEngine
 import com.example.ui.components.FormatBadge
 import com.example.ui.components.formatDuration
+import com.example.ui.components.rememberIsAndroidTv
 import com.example.ui.components.tvFocusHighlight
 import com.example.ui.theme.CinemaAmber
 import com.example.ui.theme.CinemaAmberBright
@@ -1322,6 +1327,23 @@ private fun PlayerSpeedMenuControl(
     }
 }
 
+/** A TV may still be in touch mode after a pointer click or a WebView handoff. */
+@Composable
+@OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
+internal fun rememberRecoveryFocus(key: Any): FocusRequester {
+    val focus = remember { FocusRequester() }
+    val isTv = rememberIsAndroidTv()
+    val input = LocalInputModeManager.current
+    LaunchedEffect(key) {
+        if (isTv && input.inputMode != InputMode.Keyboard) {
+            input.requestInputMode(InputMode.Keyboard)
+            withFrameNanos { } // Let the buttons become focusable in keyboard mode.
+        }
+        focus.requestFocus()
+    }
+    return focus
+}
+
 @Composable
 internal fun PlayerErrorCard(
     message: String,
@@ -1332,9 +1354,11 @@ internal fun PlayerErrorCard(
     onSwitchDecoderMode: (VideoDecoderMode) -> Unit = {},
     onSkipBadSegment: () -> Unit = {},
     onForceHls: () -> Unit,
+    alternativeAction: Pair<String, () -> Unit>? = null,
     onBack: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val retryFocus = rememberRecoveryFocus(message)
     Surface(
         modifier = modifier.widthIn(max = 440.dp),
         shape = RoundedCornerShape(20.dp),
@@ -1342,7 +1366,7 @@ internal fun PlayerErrorCard(
         border = BorderStroke(1.dp, SignalRose.copy(alpha = 0.5f))
     ) {
         Column(
-            modifier = Modifier.padding(20.dp),
+            modifier = Modifier.verticalScroll(rememberScrollState()).padding(20.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
@@ -1423,6 +1447,7 @@ internal fun PlayerErrorCard(
                     onClick = onRetry,
                     modifier = Modifier
                         .weight(1f)
+                        .focusRequester(retryFocus)
                         .tvFocusHighlight(shape = RoundedCornerShape(12.dp), borderColor = Color.White)
                         .testTag("player_error_retry_button"),
                     colors = ButtonDefaults.buttonColors(containerColor = CinemaAmber)
@@ -1432,7 +1457,13 @@ internal fun PlayerErrorCard(
                     Text("Retry")
                 }
             }
-            if (currentFormat != StreamFormat.HLS && currentFormat != StreamFormat.M3U8) {
+            if (alternativeAction != null) {
+                OutlinedButton(
+                    onClick = alternativeAction.second,
+                    modifier = Modifier.fillMaxWidth().tvFocusHighlight(shape = RoundedCornerShape(12.dp))
+                        .testTag("player_error_alternative")
+                ) { Text(alternativeAction.first, color = CinemaAmber) }
+            } else if (currentFormat != StreamFormat.HLS && currentFormat != StreamFormat.M3U8 && !currentFormat.isYouTubeFormat) {
                 OutlinedButton(
                     onClick = onForceHls,
                     modifier = Modifier

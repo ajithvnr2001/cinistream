@@ -51,6 +51,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -95,6 +96,7 @@ fun JsonPlaylistSheet(
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val firstItemFocusRequester = remember { FocusRequester() }
+    val searchable = items.size > 4
     var query by rememberSaveable { mutableStateOf("") }
     var selectedCategory by rememberSaveable { mutableStateOf("All") }
     var selectedTypeFilter by rememberSaveable { mutableStateOf("ALL") }
@@ -102,6 +104,7 @@ fun JsonPlaylistSheet(
     var showYouTubeApiKeyDialog by rememberSaveable { mutableStateOf(false) }
 
     LaunchedEffect(selectedPlaylistId) {
+        query = ""
         selectedCategory = "All"
         selectedTypeFilter = "ALL"
     }
@@ -180,6 +183,9 @@ fun JsonPlaylistSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                // A shrinking lazy list can move the sheet's expanded anchor past the
+                // hidden threshold. Keep the viewport stable as search results change.
+                .then(if (searchable) Modifier.height(800.dp) else Modifier)
                 .padding(horizontal = 20.dp)
                 .padding(bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
@@ -198,7 +204,11 @@ fun JsonPlaylistSheet(
                         overflow = TextOverflow.Ellipsis
                     )
                     Text(
-                        text = "${filtered.size} titles · Click any poster to play",
+                        text = if (filtered.isEmpty()) {
+                            stringResource(R.string.catalog_no_matches)
+                        } else {
+                            pluralStringResource(R.plurals.catalog_results, filtered.size, filtered.size)
+                        },
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -282,7 +292,7 @@ fun JsonPlaylistSheet(
                 }
             }
 
-            if (items.size > 4) {
+            if (searchable) {
                 OutlinedTextField(
                     value = query,
                     onValueChange = { query = it },
@@ -359,7 +369,7 @@ fun JsonPlaylistSheet(
             LazyColumn(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(max = 460.dp),
+                    .then(if (searchable) Modifier.weight(1f) else Modifier.heightIn(max = 460.dp)),
                 contentPadding = PaddingValues(vertical = 4.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {

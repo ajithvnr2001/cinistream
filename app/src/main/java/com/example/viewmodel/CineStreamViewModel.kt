@@ -5,6 +5,7 @@ import android.content.Intent
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.R
 import com.example.data.AppDatabase
 import com.example.data.ContinueWatchingHelper
 import com.example.data.MediaHistoryEntity
@@ -105,6 +106,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -115,6 +117,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
@@ -436,8 +439,10 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
 
     private var qualityProbeJob: Job? = null
 
-    private val _navEvents = MutableSharedFlow<CineNavigationEvent>(extraBufferCapacity = 4)
-    val navEvents: SharedFlow<CineNavigationEvent> = _navEvents.asSharedFlow()
+    // A cold ACTION_VIEW can finish before the NavHost starts collecting. A SharedFlow with
+    // extra capacity still discards events in that window. Queue each action for one consumer.
+    private val _navEvents = Channel<CineNavigationEvent>(Channel.BUFFERED)
+    val navEvents = _navEvents.receiveAsFlow()
 
     private var progressPollingJob: Job? = null
     private var jsonEnrichJob: Job? = null
@@ -445,6 +450,7 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
     private var sleepTimerJob: Job? = null
     private var upNextCountdownJob: Job? = null
     private var channelZapBannerJob: Job? = null
+    private var epgLoadJob: Job? = null
     private var dismissedUpNextEpisodeId: String? = null
     private var lastSavedProgressUri: String? = null
     private var lastSavedProgressMs: Long = -1L
@@ -790,7 +796,7 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
                         if (inspection.entries.size == 1) {
                             playM3uEntry(inspection.entries.first())
                         } else {
-                            _navEvents.tryEmit(CineNavigationEvent.OpenM3uSheet)
+                            _navEvents.send(CineNavigationEvent.OpenM3uSheet)
                         }
                         return@launch
                     }
@@ -860,7 +866,7 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
                     if (!autoEpg.isNullOrBlank()) {
                         loadEpgFromUrl(autoEpg, silent = true)
                     }
-                    _navEvents.tryEmit(CineNavigationEvent.OpenM3uSheet)
+                    _navEvents.send(CineNavigationEvent.OpenM3uSheet)
                 }
                 M3uInspectionResult.DirectHlsStream,
                 M3uInspectionResult.FallbackDirectPlay -> {
@@ -901,7 +907,7 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
                 title = sample.title,
                 sourceUri = sample.url,
                 format = sample.format,
-                isLocalFile = false,
+                isLocalFile = sample.url.startsWith("file://"),
                 initialSubtitles = subs,
                 posterUrl = sample.posterUrl
             )
@@ -909,6 +915,9 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     // ==================== JSON PLAYLIST & IMDB INTEGRATION ====================
+
+    private fun loadedPlaylistMessage(count: Int, label: String): String =
+        getApplication<Application>().resources.getQuantityString(R.plurals.playlist_items_loaded, count, count, label)
 
     fun loadJsonPlaylistFromUrl(
         url: String,
@@ -975,12 +984,12 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
                         }
                         _uiState.update {
                             it.copy(
-                                toastMessage = "Loaded ${result.items.size} items from $label$playlistCountSuffix"
+                                toastMessage = loadedPlaylistMessage(result.items.size, label) + playlistCountSuffix
                             )
                         }
                     }
                     if (openSheetOnSuccess) {
-                        _navEvents.tryEmit(CineNavigationEvent.OpenJsonSheet)
+                        _navEvents.send(CineNavigationEvent.OpenJsonSheet)
                     }
                     prewarmFirstItemOrigin(updatedState.items.ifEmpty { updatedState.allItems })
                     startJsonImdbEnrichment(updatedState.allItems)
@@ -1061,6 +1070,7 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
         if (successCount > 0) {
             if (showSummaryToast) {
                 val totalItems = latestState.allItems.size
+                val titles = getApplication<Application>().resources.getQuantityString(R.plurals.catalog_titles, totalItems, totalItems)
                 val failedSuffix = if (successCount < cleanedUrls.size) {
                     " (${cleanedUrls.size - successCount} unreachable)"
                 } else {
@@ -1068,7 +1078,7 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
                 }
                 _uiState.update {
                     it.copy(
-                        toastMessage = "Refreshed $successCount JSON playlist${if (successCount == 1) "" else "s"} · $totalItems titles$failedSuffix"
+                        toastMessage = "Refreshed $successCount JSON playlist${if (successCount == 1) "" else "s"} · $titles$failedSuffix"
                     )
                 }
             }
@@ -1111,9 +1121,9 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
                         ""
                     }
                     _uiState.update {
-                        it.copy(toastMessage = "Loaded ${result.items.size} items from $label$playlistCountSuffix")
+                        it.copy(toastMessage = loadedPlaylistMessage(result.items.size, label) + playlistCountSuffix)
                     }
-                    _navEvents.tryEmit(CineNavigationEvent.OpenJsonSheet)
+                    _navEvents.send(CineNavigationEvent.OpenJsonSheet)
                     prewarmFirstItemOrigin(updatedState.items.ifEmpty { updatedState.allItems })
                     startJsonImdbEnrichment(updatedState.allItems)
                     hydratePendingYouTubePlaylists(updatedState.allItems)
@@ -1762,7 +1772,7 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
                     updateSeriesItemEverywhere(item.id) { merged }
                     _uiState.update {
                         it.copy(
-                            toastMessage = "Loaded ${merged.totalEpisodes} items from ${merged.title}"
+                            toastMessage = loadedPlaylistMessage(merged.totalEpisodes, merged.title)
                         )
                     }
                 }
@@ -1817,7 +1827,10 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
         positionMs: Long,
         durationMs: Long
     ) {
+        if (_uiState.value.activeSession?.isYouTube != true) return
         val currentState = _youtubePlaybackState.value
+        // Periodic metadata and pause callbacks continue after an IFrame error.
+        if (currentState.errorMessage != null && !isPlaying) return
         _youtubePlaybackState.value = currentState.copy(
             isPlaying = isPlaying,
             isBuffering = isBuffering,
@@ -1868,7 +1881,7 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
         isUnplayableOrRestricted: Boolean
     ) {
         val session = _uiState.value.activeSession ?: return
-        if (!session.isYouTube) return
+        if (!session.isYouTube || session.youtubeVideoId != videoId) return
         val seriesId = session.seriesItemId
         val episodeId = session.episodeId
         if (isUnplayableOrRestricted && !seriesId.isNullOrBlank() && !episodeId.isNullOrBlank()) {
@@ -1890,7 +1903,6 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
         _youtubePlaybackState.update {
             it.copy(isPlaying = false, isBuffering = false, errorMessage = message)
         }
-        _uiState.update { it.copy(toastMessage = message) }
     }
 
     fun switchToNextCdnMirror() {
@@ -2619,7 +2631,8 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
                                     val info = imdbClient.lookup(
                                         imdbId = item.imdbId,
                                         titleQuery = item.title,
-                                        releaseYear = item.releaseYear
+                                        releaseYear = item.releaseYear,
+                                        isSeries = item.isSeries
                                     )
                                     if (info != null) {
                                         item.id to item.copy(
@@ -2659,6 +2672,7 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
         val enriched = coroutineScope {
             current.map { sample ->
                 async {
+                    if (sample.imdbId == null) return@async sample
                     semaphore.withPermit {
                         val info = imdbClient.lookup(
                             imdbId = sample.imdbId,
@@ -2742,6 +2756,7 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
                             id = sidecar.id,
                             url = Uri.fromFile(audioFile).toString(),
                             label = sidecar.label,
+                            language = sidecar.language,
                             formatBadge = sidecar.formatBadge,
                             isHls = sidecar.isHls,
                             isDash = false
@@ -2999,7 +3014,7 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
         )
 
         syncBackgroundAudioNotification()
-        _navEvents.tryEmit(CineNavigationEvent.OpenPlayer)
+        _navEvents.send(CineNavigationEvent.OpenPlayer)
     }
 
     // ==================== NETWORK & BUFFER STATS OVERLAY ====================
@@ -3073,6 +3088,7 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
             mirrors = updatedSession.mirrors,
             headers = updatedSession.headers,
             externalAudios = updatedSession.externalAudios,
+            autoSelectAudioId = playerManager.selectedExternalAudioId,
             mediaTitle = updatedSession.title
         )
 
@@ -3167,7 +3183,7 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
                 mirrors = updatedSession.mirrors,
                 headers = updatedSession.headers,
                 externalAudios = remaining,
-                autoSelectAudioId = null,
+                autoSelectAudioId = playerManager.selectedExternalAudioId?.takeUnless { it == audioId },
                 mediaTitle = updatedSession.title
             )
         }
@@ -3219,6 +3235,7 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
                     mirrors = updatedSession.mirrors,
                     headers = updatedSession.headers,
                     externalAudios = updatedSession.externalAudios,
+                    autoSelectAudioId = playerManager.selectedExternalAudioId,
                     mediaTitle = updatedSession.title
                 )
             }
@@ -3361,6 +3378,16 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
 
     fun retryWithFormat(overrideFormat: StreamFormat) {
         val session = _uiState.value.activeSession ?: return
+        if (session.isYouTube) {
+            youtubeSessionGeneration++
+            _youtubePlaybackState.value = PlayerPlaybackState(isBuffering = true)
+            val retry = session.copy(
+                sessionGeneration = youtubeSessionGeneration,
+                startPositionMs = _youtubeProgressState.value.currentPositionMs
+            )
+            _uiState.update { it.copy(activeSession = retry) }
+            return
+        }
         viewModelScope.launch {
             val updated = session.copy(format = overrideFormat)
             _uiState.update { it.copy(activeSession = updated) }
@@ -3377,6 +3404,7 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
                 mirrors = updated.mirrors,
                 headers = updated.headers,
                 externalAudios = updated.externalAudios,
+                autoSelectAudioId = playerManager.selectedExternalAudioId,
                 mediaTitle = updated.title
             )
         }
@@ -3481,7 +3509,7 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
         if (!session.isYouTube && playerManager.hasLoadedMedia()) {
             playerManager.player.play()
             syncBackgroundAudioNotification()
-            _navEvents.tryEmit(CineNavigationEvent.OpenPlayer)
+            _navEvents.trySend(CineNavigationEvent.OpenPlayer)
             return
         }
         viewModelScope.launch {
@@ -3497,7 +3525,7 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
                 isLocalFile = session.isLocalFile,
                 initialSubtitles = session.externalSubtitles,
                 initialExternalAudios = session.externalAudios,
-                autoSelectAudioId = session.externalAudios.lastOrNull()?.id,
+                autoSelectAudioId = playerManager.selectedExternalAudioId,
                 resumePositionMs = resumeMs,
                 mirrors = session.mirrors,
                 headers = session.headers,
@@ -4004,8 +4032,12 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
             }
             return
         }
-        viewModelScope.launch {
-            _epgState.update { it.copy(epgUrl = trimmed, isLoading = true, errorMessage = null) }
+        epgLoadJob?.cancel()
+        epgLoadJob = viewModelScope.launch {
+            _epgState.update { current ->
+                if (current.epgUrl == trimmed) current.copy(isLoading = true, errorMessage = null)
+                else EpgUiState(epgUrl = trimmed, isLoading = true)
+            }
             prefsRepo.updateEpgUrl(trimmed)
             val result = xmltvEpgParser.fetchAndParse(trimmed)
             result.onFailure { err ->
@@ -4014,18 +4046,19 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
                 if (!silent) {
                     _uiState.update { it.copy(toastMessage = "EPG load failed: $msg") }
                 }
-            }.onSuccess { programsMap ->
-                val totalPrograms = programsMap.values.sumOf { it.size }
+            }.onSuccess { guide ->
+                val totalPrograms = guide.programCount
                 _epgState.update {
                     it.copy(
                         isLoading = false,
-                        programsByChannel = programsMap,
+                        programsByChannel = guide.byChannel,
                         loadedProgramCount = totalPrograms,
                         errorMessage = null
                     )
                 }
                 if (!silent) {
-                    _uiState.update { it.copy(toastMessage = "Loaded EPG guide ($totalPrograms programs)") }
+                    val count = getApplication<Application>().resources.getQuantityString(R.plurals.epg_programs, totalPrograms, totalPrograms)
+                    _uiState.update { it.copy(toastMessage = "Loaded EPG guide ($count)") }
                 }
             }
         }
@@ -4437,6 +4470,7 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
                         id = sidecar.id,
                         url = Uri.fromFile(audioFile).toString(),
                         label = sidecar.label,
+                        language = sidecar.language,
                         formatBadge = sidecar.formatBadge,
                         isHls = sidecar.isHls,
                         isDash = false

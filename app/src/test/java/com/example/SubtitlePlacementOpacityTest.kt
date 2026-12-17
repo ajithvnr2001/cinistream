@@ -385,7 +385,6 @@ class SubtitlePlacementOpacityTest {
             .performClick()
         assertTrue(openedLiveBar)
 
-        assertEquals(53, BuildConfig.VERSION_CODE)
-        assertEquals("1.53", BuildConfig.VERSION_NAME)
+        assertReleaseMetadata()
     }
 }

@@ -20,6 +20,7 @@ import java.util.zip.GZIPInputStream
  * Streaming XMLTV (.xml and .xml.gz) EPG parser and Now/Next schedule resolver for Live TV M3U playlists.
  */
 class XmltvEpgParser(private val okHttpClient: OkHttpClient) {
+    data class Guide(val byChannel: Map<String, List<EpgProgram>>, val programCount: Int)
 
     companion object {
         private const val MAX_PROGRAMS_CACHED = 12_000
@@ -45,10 +46,10 @@ class XmltvEpgParser(private val okHttpClient: OkHttpClient) {
         fun normalizeKey(raw: String): String =
             raw.trim().lowercase(Locale.US).replace(Regex("[^a-z0-9]"), "")
 
-        fun parseXml(inputStream: InputStream, nowMs: Long = System.currentTimeMillis()): Map<String, List<EpgProgram>> {
+        fun parseXml(inputStream: InputStream, nowMs: Long = System.currentTimeMillis()): Guide {
             val windowStart = nowMs - 6 * 3600_000L
             val windowEnd = nowMs + 24 * 3600_000L
-            val channelDisplayNames = HashMap<String, MutableList<String>>()
+            val channelDisplayNames = HashMap<String, MutableSet<String>>()
             val programsByKey = HashMap<String, MutableList<EpgProgram>>()
 
             val parser = Xml.newPullParser()
@@ -75,9 +76,9 @@ class XmltvEpgParser(private val okHttpClient: OkHttpClient) {
                             "display-name" -> {
                                 val cid = currentChannelId
                                 if (!cid.isNullOrBlank()) {
-                                    val display = runCatching { parser.nextText().trim() }.getOrDefault("")
+                                    val display = runCatching { normalizeKey(parser.nextText()) }.getOrDefault("")
                                     if (display.isNotBlank()) {
-                                        channelDisplayNames.getOrPut(cid) { mutableListOf() }.add(display)
+                                        channelDisplayNames.getOrPut(cid) { mutableSetOf() }.add(display)
                                     }
                                 }
                             }
@@ -113,8 +114,7 @@ class XmltvEpgParser(private val okHttpClient: OkHttpClient) {
                                     )
                                     val key = normalizeKey(progChannel)
                                     programsByKey.getOrPut(key) { mutableListOf() }.add(program)
-                                    channelDisplayNames[progChannel]?.forEach { name ->
-                                        val nameKey = normalizeKey(name)
+                                    channelDisplayNames[progChannel]?.forEach { nameKey ->
                                         if (nameKey.isNotBlank() && nameKey != key) {
                                             programsByKey.getOrPut(nameKey) { mutableListOf() }.add(program)
                                         }
@@ -129,11 +129,11 @@ class XmltvEpgParser(private val okHttpClient: OkHttpClient) {
                 eventType = parser.next()
             }
 
-            return programsByKey.mapValues { (_, list) -> list.sortedBy { it.startMs } }
+            return Guide(programsByKey.mapValues { (_, list) -> list.sortedBy { it.startMs } }, totalParsed)
         }
 
         fun parseXmlString(xml: String, nowMs: Long = System.currentTimeMillis()): Map<String, List<EpgProgram>> =
-            parseXml(ByteArrayInputStream(xml.toByteArray(Charsets.UTF_8)), nowMs)
+            parseXml(ByteArrayInputStream(xml.toByteArray(Charsets.UTF_8)), nowMs).byChannel
 
         fun resolveNowNext(
             epgIndex: Map<String, List<EpgProgram>>,
@@ -155,7 +155,7 @@ class XmltvEpgParser(private val okHttpClient: OkHttpClient) {
         }
     }
 
-    suspend fun fetchAndParse(epgUrl: String): Result<Map<String, List<EpgProgram>>> =
+    suspend fun fetchAndParse(epgUrl: String): Result<Guide> =
         withContext(Dispatchers.IO) {
             runCatching {
                 val trimmed = epgUrl.trim()

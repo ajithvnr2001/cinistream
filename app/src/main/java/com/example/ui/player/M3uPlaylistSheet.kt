@@ -36,6 +36,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -44,11 +45,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
-import com.example.model.ChannelEpgNowNext
+import com.example.player.XmltvEpgParser
 import com.example.model.M3uEntry
 import com.example.ui.components.FormatBadge
 import com.example.ui.components.tvFocusHighlight
@@ -70,7 +72,6 @@ fun M3uPlaylistSheet(
     onSelectEntry: (M3uEntry) -> Unit,
     epgState: EpgUiState = EpgUiState(),
     onLoadEpgUrl: (String) -> Unit = {},
-    resolveChannelEpg: (M3uEntry) -> ChannelEpgNowNext? = { null },
     favoriteMediaKeys: Set<String> = emptySet(),
     onToggleFavoriteEntry: (M3uEntry) -> Unit = {}
 ) {
@@ -79,6 +80,13 @@ fun M3uPlaylistSheet(
     var query by rememberSaveable { mutableStateOf("") }
     var showEpgInput by rememberSaveable { mutableStateOf(false) }
     var epgUrlInput by rememberSaveable(epgState.epgUrl) { mutableStateOf(epgState.epgUrl) }
+    val programs = epgState.programsByChannel
+    val guideTime by produceState(System.currentTimeMillis(), programs) {
+        while (programs.isNotEmpty()) {
+            value = System.currentTimeMillis()
+            delay(1_000L)
+        }
+    }
 
     LaunchedEffect(Unit) {
         delay(120L)
@@ -120,13 +128,12 @@ fun M3uPlaylistSheet(
                         text = stringResource(R.string.section_m3u_playlist),
                         style = MaterialTheme.typography.headlineSmall
                     )
+                    val streams = pluralStringResource(R.plurals.playlist_streams, filtered.size, filtered.size)
+                    val count = epgState.loadedProgramCount
                     Text(
-                        text = buildString {
-                            append("${filtered.size} streams")
-                            if (epgState.loadedProgramCount > 0) {
-                                append(" · EPG: ${epgState.loadedProgramCount} programs")
-                            }
-                        },
+                        text = if (count > 0) {
+                            "$streams · EPG: ${pluralStringResource(R.plurals.epg_programs, count, count)}"
+                        } else streams,
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -208,7 +215,7 @@ fun M3uPlaylistSheet(
             ) {
                 itemsIndexed(filtered, key = { _, item -> item.id }) { idx, entry ->
                     val isActive = entry.id == activeEntryId
-                    val epgNowNext = resolveChannelEpg(entry)
+                    val epgNowNext = XmltvEpgParser.resolveNowNext(programs, entry, guideTime)
                     val isFav = entry.url in favoriteMediaKeys
                     Surface(
                         onClick = {
@@ -287,10 +294,12 @@ fun M3uPlaylistSheet(
                                     overflow = TextOverflow.Ellipsis
                                 )
                                 LinearProgressIndicator(
-                                    progress = { epgNowNext.now.progressFraction(System.currentTimeMillis()) },
+                                    progress = { epgNowNext.now.progressFraction(guideTime) },
                                     modifier = Modifier.fillMaxWidth(),
                                     color = CinemaAmber
                                 )
+                            } else if (epgNowNext?.next != null) {
+                                Text("NEXT: ${epgNowNext.next.title}", style = MaterialTheme.typography.labelSmall, color = StreamCyan)
                             }
                         }
                     }

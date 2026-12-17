@@ -1,80 +1,37 @@
-# Testing & Troubleshooting Playbook (v1.51)
+# Testing & Troubleshooting Playbook
 
-This document covers CineStream v1.51's **233-test automated JVM & Robolectric test suite (31 suites)**, how to read every indicator in **Stats for Nerds**, and actionable troubleshooting playbooks.
+Run `./gradlew :app:testDebugUnitTest :app:lintDebug` from the repository root. The authoritative totals and skips are in `app/build/reports/tests/testDebugUnitTest/index.html`. The S3 and YouTube live tests require opt-in service configuration. See [release checks](RELEASE.md) for the full build, report generator and device tests.
 
 ---
 
-## 1. Automated Test Suite (233 Tests Across 31 Suites)
+## 1. Automated Test Suite
 
 CineStream uses **JUnit 4**, **Robolectric (`4.16.1`)**, and **Jetpack Compose UI Test (`createComposeRule`)** so pure engines, HTTP/API flows, Room/DataStore logic, offline downloads, direct signed-CDN & Multi-CDN failover, external audio pipelines, **HDR10/Dolby Vision SDR Tone Mapping (`HdrToneMappingEngineTest`)**, **Android TV Multi-Codec & ABR Stability (`TvMultiCodecStabilityTest`)**, **v1.51 `VideoFreezeWatchdog`** (3s silent freeze, 0.5 fps slideshow choke, callback-masked drop-choke, 6s buffered decoder deadlock, forward keyframe hop, 3-tier HW→FFmpeg escalation, 90s/seek budget forgiveness & manual Unfreeze UI), **v1.49–v1.50 `AutoSyncEngine` / `MkvSyncInspector` / `SpeechVadAudioProcessor` / `AutoSyncAlertPolicy`**, **v1.48 `MainActivityLaunchTest`**, `SubtitlePlacementEngine`, `VideoResizeEngine`, Netflix-style transport & `AudioQualitySheet`, and Compose UI/TV focus interactions verify rapidly on the JVM without an emulator.
 
 ### Running Tests
 ```bash
-# Run all 233 unit & Robolectric UI tests across 31 suites
-gradle :app:testDebugUnitTest
+# Run all unit & Robolectric UI tests
+./gradlew :app:testDebugUnitTest
 
-# Run HDR10 / Dolby Vision SDR Tone Mapping tests (9 tests)
-gradle :app:testDebugUnitTest --tests "com.example.HdrToneMappingEngineTest"
-
-# Run Android TV Multi-Codec, NextLib HW-first, ABR Cap & Watchdog Stability tests (11 tests)
-gradle :app:testDebugUnitTest --tests "com.example.TvMultiCodecStabilityTest"
-
-# Run v1.51 Video Freeze Watchdog (slideshow, drop-choke, buffered deadlock, 3-tier recovery, forgiveness & UI — 13 tests)
-gradle :app:testDebugUnitTest --tests "com.example.VideoFreezeWatchdogTest"
-
-# Run v1.49-v1.50 Auto-Sync Detector (MKV EBML audit, PCM VAD correlation, embedded subtitle shift & AlertPolicy — 7 tests)
-gradle :app:testDebugUnitTest --tests "com.example.AutoSyncEngineTest"
-
-# Run v1.48 Cold-Launch Safety tests (API 24, API 28 Android 9 Leanback TV w/ persisted state & API 36 — 4 tests)
-gradle :app:testDebugUnitTest --tests "com.example.MainActivityLaunchTest"
-
-# Run Subtitle Anywhere Placement (9-zone + X/Y + Alignment), Dual Text/Box Opacity & Non-Dimming Position Panel tests (8 tests)
-gradle :app:testDebugUnitTest --tests "com.example.SubtitlePlacementOpacityTest"
-
-# Run Netflix-Style Center Transport, Cumulative Seek HUD, Prev/Next Playlist & Unified Audio/Subtitles/Resolution Sheet tests (9 tests)
-gradle :app:testDebugUnitTest --tests "com.example.NetflixPlayerControlsTest"
-
-# Run Direct Signed CDN (TorBox 64KB Range probe, 4x->1x strict-206/429 fallback, StatFs >8GB, Content-Disposition MKV) & Multi-CDN failover tests (8 tests)
-gradle :app:testDebugUnitTest --tests "com.example.DirectCdnAndMultiCdnDownloadTest"
-
-# Run Auto SurfaceView/TextureView VideoResizeEngine, GPU Matrix, Smart Cinema, TV Resize & Zoom Bar & Subtitle-Safe tests (10 tests)
-gradle :app:testDebugUnitTest --tests "com.example.VideoResizeEngineTest"
-
-# Run External Audio URLs, Unbounded ±60 min Sync, JSON Playlist Auto-Audio & Web Remote tests (10 tests)
-gradle :app:testDebugUnitTest --tests "com.example.ExternalAudioUrlSyncTest"
-
-# Run Movie Collections, Flat Grouping, Per-Movie IMDb & CollectionDetailSheet UI tests (6 tests)
-gradle :app:testDebugUnitTest --tests "com.example.MovieCollectionsTest"
-
-# Run 8× HLS / 4× Multi-Chunk Resumable Offline Downloads, External Audio Bundling (MP3/AC3/FLAC/WAV/M4A/HLS), Multi-Quality/Audio Picker & Mobile Player tests (20 tests)
-gradle :app:testDebugUnitTest --tests "com.example.MobilePlayerDownloadTest"
-
-# Run Multi-Account WebDAV, Room v4, PROPFIND Redirect/Auth & UI tests (6 tests)
-gradle :app:testDebugUnitTest --tests "com.example.MultiAccountWebDavTest"
-
-# Run HLS-segment AudioSyncMediaSource & SampleStream tests (4 tests)
-gradle :app:testDebugUnitTest --tests "com.example.HlsAudioSyncSampleStreamTest"
-
-# Run Direct ms/s/m Audio & Subtitle Sync Input UI + Math tests (5 tests)
-gradle :app:testDebugUnitTest --tests "com.example.AudioSyncNumericInputTest"
-
-# Run Mobile Vertical Brightness HUD & Android TV Brightness Control tests (5 tests)
-gradle :app:testDebugUnitTest --tests "com.example.BrightnessControlTest"
-
-# Run Media3 1.11.1 HLS external subtitle transcoding tests (6 tests)
-gradle :app:testDebugUnitTest --tests "com.example.HlsSubtitleTranscodingTest"
-
-# Run Ecosystem, Web Remote, Local Sync, EPG & Dual Subtitle tests (15 tests)
-gradle :app:testDebugUnitTest --tests "com.example.CineStreamV24FeaturesTest"
-
-# Run Frame-Drop, Continue Watching, Audio Delay & Auto-VPN tests (11 tests)
-gradle :app:testDebugUnitTest --tests "com.example.CineStreamV23FeaturesTest"
-
-# Run Private DNS, NordVPN WireGuard & CredentialVault tests (14 tests)
-gradle :app:testDebugUnitTest --tests "com.example.PrivateDnsAndNordVpnTest"
+# Select one or more suites by class name. Restore the full suite before generating a release report.
+./gradlew :app:testDebugUnitTest \
+  --tests com.example.MainActivityLaunchTest \
+  --tests com.example.StreamRecoveryTest \
+  --tests com.example.ExternalAudioUrlSyncTest \
+  --tests com.example.TvMultiCodecStabilityTest
 ```
 
-### Complete Test Coverage Matrix (`app/src/test/java/com/example/`)
+### Newer regression suites and checks (`app/src/test/java/com/example/`)
+
+- `MainActivityLaunchTest`: cold launch, invalid URL → clear, invalid URL → replace.
+- `StreamRecoveryTest`: bounded TS peeking, split delimiters, sample boundaries, seek resets, failed range probes, HTTP retries, mirror switching and observed protocols.
+- `ExternalAudioUrlSyncTest`: identification of external tracks in merged Media3 groups.
+- `YouTubePlaylistIntegrationTest` and `S3StorageIntegrationTest`: local tests plus optional live checks.
+- `ReleaseMetadata.kt`: shared version and package expectations.
+
+### Historical suite inventory (v1.51)
+
+These counts describe the earlier release. Use `scripts/release_report.py` after a full build for current totals.
 
 | Test Suite | Tests | Coverage |
 | :--- | :---: | :--- |
@@ -109,17 +66,16 @@ gradle :app:testDebugUnitTest --tests "com.example.PrivateDnsAndNordVpnTest"
 | `FocusHighlightRobolectricTest.kt` | 2 | Android TV `tvFocusHighlight` focus ring and scale behavior. |
 | `ExampleRobolectricTest.kt` | 1 | App name resource verification (`CineStream`). |
 | `ExampleUnitTest.kt` | 1 | Baseline JVM sanity check. |
-| **Total** | **233** | **100% passing on local JVM (`gradle :app:testDebugUnitTest`).** |
 
 ---
 
 ## 2. Reading "Stats for Nerds" Telemetry
 
-Toggle **Stats for Nerds** from **Tracks → Stats for Nerds** during playback (0% overhead when hidden):
+Open **Stats** in the player or **Tracks → Stats for Nerds** during playback:
 
 | Metric | What It Shows & Healthy Ranges |
 | :--- | :--- |
-| **Header Pills** | State (`PLAYING`/`BUFFERING`/`PAUSED`), transport (`HTTP/3` emerald Cronet QUIC vs `HTTP/2` blue OkHttp), active Private DNS (`1.1.1.1`/`8.8.8.8`), and active VPN (`NORD` WireGuard / `VPN` system). |
+| **Header Pills** | Playback state, observed protocol and client, Private DNS and VPN. A client name alone does not establish a protocol. Local playback doesn't negotiate HTTP. |
 | **Stream** | Format (`HLS`, `M3U8`, `DASH`, `MKV`, `MP4`, `LOCAL`) and active origin host. |
 | **Conn Speed** | Live `DefaultBandwidthMeter` estimate (should be ≥1.3× video bitrate). |
 | **Net Activity** | 24-second live throughput sparkline + session bytes downloaded. Spikes followed by `0 KB/s` are normal once the 40 MB / 45s buffer is full. |
@@ -128,7 +84,7 @@ Toggle **Stats for Nerds** from **Tracks → Stats for Nerds** during playback (
 | **CDN / Cache** | Active mirror (`Node 1/3`), **`RAM Direct`** (TV) or `Edge used / 128 MB` (Mobile), and **`2×`/`3× Prefetch (hit%)`**. |
 | **Video / Codecs** | Resolution, FPS, video bitrate, and audio codec/channels/sample rate (`Stereo` preferred on TV). |
 | **Decoder** | Active engine (`HW · c2.*` / `SW · FFmpeg`) + queueing mode (`Async` / `Sync`). |
-| **Video Health** | Live rendered FPS, freeze watchdog state (`OK · 24 fps`, `Frozen 2.1s`, `Recovering…`, `Recovered ×1`), and 1-tap **Unfreeze** pill. |
+| **Video Health** | Rendered buffers and FPS, watchdog state and **Unfreeze**. A time counter or even a renderer callback alone cannot prove visible motion. Check a moving picture, preferably with a burned-in clock. |
 | **Auto-Sync / Route** | Live Auto-Sync status (`Off`, `In Sync`, `Sync Drift Detected`, `Track Mismatch Detected`), live A/V clock skew (`ms`), and active audio output route (`HDMI`, `Bluetooth A2DP`, `Speaker`, etc.). |
 | **Dropped** | Total drops + rolling `drops/sec` + diagnosis: **Healthy**, **Seek Burst**, **Stream PTS / Re-Sync** (URL-side), or **SW CPU Load** (player-side). |
 
@@ -142,8 +98,7 @@ Toggle **Stats for Nerds** from **Tracks → Stats for Nerds** during playback (
 - **If badge says `Stream PTS / Re-Sync` (Amber):** Hardware decoding is fine, but the stream URL/origin has uneven PTS timestamps or bad segment splices. Try switching **CDN Mirror** or using **Skip Segment (+5s)** if it occurs at a single point.
 
 ### 2. Slow Speed or Stalling on ISP Wi-Fi (QUIC UDP-443 Throttling)
-- `QuicThroughputWatchdog` automatically demotes throttled HTTP/3 QUIC to IPv4-first HTTP/2 TCP after repeated slow segments or stalls.
-- You can also force **HTTP/2** permanently in **Tracks → Network Transport → HTTP/2**, enable **Cloudflare 1.1.1.1 DoH**, or enable **Auto-VPN Failover** in **DNS & VPN**.
+- In Auto, repeated slow segments or stalls can trigger a switch from Cronet to OkHttp. **Tracks → Network Transport** chooses a preferred client. A server may still negotiate HTTP/1.1. Check the protocol in Stats and the active mirror before diagnosing a transport issue.
 
 ### 3. External Audio URLs (`.m3u8` / Direct Audio Formats) & Multi-Minute Sync
 - **Adding at Runtime:** Open **Tracks → Audio → Add External Audio URL** (or push via **Web Remote → External Audio URL** on TV) and paste any `.m3u8`, **`.mp3`, `.ac3`, `.eac3`, `.flac`, `.wav`, `.m4a`**, `.aac`, `.dts`, `.opus`, `.ogg`, or muxed `.mp4`/`.mkv` URL. `ExternalAudioUrlInspector` detects both extensions and `Content-Type` headers on extensionless URLs, while `AudioOnlyFilteringMediaSource` strips any video stream automatically and exposes only the external audio track.
@@ -169,7 +124,7 @@ Toggle **Stats for Nerds** from **Tracks → Stats for Nerds** during playback (
 - `CinePlayerManager` builds sidecar subtitle sources through `SubtitleMediaSourceBuilder` (`ProgressiveMediaSource` + `SubtitleExtractor` → `application/x-media3-cues`) and sets `experimentalParseSubtitlesDuringExtraction(true)` on `DefaultHlsExtractorFactory`, supporting `.srt`, `.vtt`, `.ass`/`.ssa`, `.ttml`, and Dual Subtitles seamlessly across HLS, MKV, and MP4 streams.
 
 ### 8. `c2.qti.hevc.decoder` Crash on 4K 10-Bit HDR10
-- CineStream automatically excludes `.low_latency` codecs and fails over to **NextLib native FFmpeg (`FfmpegVideoRenderer`)** with a clean `surfaceResetToken` surface reset. You can also choose **Tracks → Video Decoder → Software (FFmpeg)** directly.
+- Try a lower resolution or AVC variant. Video fallback to FFmpeg is available on newer phones and supported x86_64 TVs. ARM TVs and Android 10 or older use platform video decoders. Include the decoder name, device model and Android version in a report.
 
 ### 9. Playback Freezes at One Specific Timestamp in HLS
 - CineStream bypasses the disk cache automatically on the first decode error. If the upstream `.ts`/`.m4s` segment itself is corrupt, tap **`Skip Segment (+5s)`** on the error card to jump cleanly past the bad GOP.
@@ -182,12 +137,13 @@ Toggle **Stats for Nerds** from **Tracks → Stats for Nerds** during playback (
 - **Mis-Flagged Anamorphic / Classic 4:3 Broadcasts:** Select **`16:9`** or **`4:3`** in the Resize bar to lock exact geometry across ABR changes and next-episode transitions.
 
 ### 12. Video Frame Freezes While Audio Keeps Playing (or Stuck Buffering With Full Buffer) (v1.51)
-- **Automatic Recovery:** `VideoFreezeWatchdog` detects 0-frame freezes, `< 2 fps` stray-frame slideshows, and callback-masked drop-chokes within **3 seconds** (and buffered decoder deadlocks with `>= 5s` already buffered in RAM within **6 seconds**). It waits `140 ms` for a rebuilt video surface before resuming, hops forward (`NEXT_SYNC`) past the corrupt GOP, switches onto **`TextureView`** on Tier 2 to escape Android TV `SurfaceView` HWC deadlocks, and blocklists the hung HW codec (`lastKnownHwVideoDecoderName`) to switch to **Software FFmpeg** on Tier 3.
-- **Manual 1-Tap Unfreeze:** Open **Tracks → Unfreeze Video** (or tap **Unfreeze** in **Stats for Nerds**). If a hardware decoder was already stalled, manual Unfreeze escalates immediately onto **Software FFmpeg + TextureView** just ahead of the frozen frame.
+- **Automatic recovery:** `VideoFreezeWatchdog` compares decoder counters, callbacks, playback progress and buffer health. It can resynchronize, reset the decoder or request a supported fallback. Recovery on legacy and ARM TV devices keeps a stationary surface.
+- **Manual recovery:** Open **Tracks → Unfreeze Video** or tap **Unfreeze** in Stats. For repeatable TS freezes, compare the same stream in standalone TS, HLS and fragmented MP4. Record whether the picture moves after pause, rewind and resume.
 
 ### 13. Auto-Sync Notifications or MKV / Lip-Sync Drift (v1.49–v1.50)
 - **Turning Auto-Sync Off or On:** Open **Tracks → Auto-Sync** or **Subtitles → Auto-Sync** and toggle **Auto-Sync Detector** OFF (or tap **Turn Off** on any alert banner). When OFF, background MKV header inspection and PCM speech VAD are completely disabled and persisted across restarts.
 - **Fixing Detected Drift:** When enabled, tap **Scan** or play dialogue with subtitles active; if reliable drift (`>= 500 ms` at `>= 80%` confidence) or an MKV `24.000 vs 23.976 fps` / track length mismatch is found, apply the 1-tap fix to Audio Delay, Embedded/External Subtitle Sync, or 24↔23.976 fps playback speed.
 
-
+### 14. YouTube Shows a Title but Won't Start
+- A title, duration or successful playlist import confirms metadata only. **Retry** recreates the embedded player. For an embedding refusal (101/150) or timeout, use **Open in YouTube**. On TVs without a suitable handler, use the QR code or the displayed link. Access decisions remain with YouTube.
 

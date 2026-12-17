@@ -67,7 +67,6 @@ import com.example.data.OfflineDownloadEntity
 import com.example.model.AbLoopState
 import com.example.model.AspectRatioMode
 import com.example.model.ChapterMarker
-import com.example.model.ChannelEpgNowNext
 import com.example.model.CollectionMovie
 import com.example.model.EpisodeSortOrder
 import com.example.model.JsonPlaylistItem
@@ -168,6 +167,7 @@ fun PlayerScreen(
     onRemoveExternalAudio: ((String) -> Unit)? = null,
     onDismissExternalAudioError: (() -> Unit)? = null,
     onRetryFormat: (StreamFormat) -> Unit,
+    onPlayOfflineDemo: () -> Unit = {},
     onSelectM3uEntry: (M3uEntry) -> Unit,
     onSelectJsonItem: (JsonPlaylistItem) -> Unit = {},
     onSelectJsonPlaylist: (String?) -> Unit = {},
@@ -244,7 +244,6 @@ fun PlayerScreen(
     onClearSecondarySubtitle: () -> Unit = {},
     epgState: EpgUiState = EpgUiState(),
     onLoadEpgUrl: (String) -> Unit = {},
-    resolveChannelEpg: (M3uEntry) -> ChannelEpgNowNext? = { null },
     favoriteMediaKeys: Set<String> = emptySet(),
     onToggleFavoriteM3uEntry: (M3uEntry) -> Unit = {},
     channelZapBanner: ChannelZapBannerState? = null,
@@ -262,6 +261,7 @@ fun PlayerScreen(
 ) {
     val isYouTubeSession = session?.isYouTube == true && !session.youtubeVideoId.isNullOrBlank()
     val youtubeController = remember { YouTubePlayerController() }
+    var showYouTubeLink by remember(session?.sessionGeneration) { mutableStateOf(false) }
     val effectivePlaybackState = if (isYouTubeSession && youtubePlaybackState != null) {
         youtubePlaybackState
     } else {
@@ -429,7 +429,7 @@ fun PlayerScreen(
             showBrightnessPanel = false
             returnFocusTarget = brightnessButtonFocusRequester
             interactionNonce++
-        } else if ((isTv || lastInputWasKey) && controlsVisible && playbackState.errorMessage == null && !isLocked) {
+        } else if ((isTv || lastInputWasKey) && controlsVisible && effectivePlaybackState.errorMessage == null && !isLocked) {
             hideControlsSafely()
         } else {
             handleExit()
@@ -441,7 +441,7 @@ fun PlayerScreen(
         controlsVisible,
         focusSeekBarOnReveal,
         isLocked,
-        playbackState.errorMessage,
+        effectivePlaybackState.errorMessage,
         showSubtitleSheet,
         showAudioQualitySheet,
         showTracksSheet,
@@ -456,7 +456,7 @@ fun PlayerScreen(
     ) {
         val noModalOpen = !showSubtitleSheet && !showAudioQualitySheet && !showTracksSheet && !showM3uSheet &&
             !showJsonSheet && !showSeriesSheet && !showSpeedMenu && !showVolumeBoostDialog &&
-            !showBrightnessPanel && !showResizePanel && !showSubtitlePositionPanel && playbackState.errorMessage == null
+            !showBrightnessPanel && !showResizePanel && !showSubtitlePositionPanel && effectivePlaybackState.errorMessage == null
         if (noModalOpen) {
             if (controlsVisible && !isLocked && (isTv || lastInputWasKey)) {
                 delay(60L)
@@ -537,7 +537,7 @@ fun PlayerScreen(
     }
     LaunchedEffect(
         controlsVisible,
-        playbackState.isPlaying,
+        effectivePlaybackState.isPlaying,
         isScrubbing,
         showSubtitleSheet,
         showAudioQualitySheet,
@@ -552,7 +552,7 @@ fun PlayerScreen(
         showSubtitlePositionPanel,
         interactionNonce
     ) {
-        val canAutoHide = controlsVisible && playbackState.isPlaying && !isScrubbing &&
+        val canAutoHide = controlsVisible && effectivePlaybackState.isPlaying && !isScrubbing &&
             !showSubtitleSheet && !showAudioQualitySheet && !showTracksSheet && !showM3uSheet && !showJsonSheet &&
             !showSeriesSheet && !showSpeedMenu && !showVolumeBoostDialog && !showBrightnessPanel &&
             !showResizePanel && !showSubtitlePositionPanel
@@ -622,7 +622,7 @@ fun PlayerScreen(
     }
 
     // Pause playback on ON_STOP unless Picture-in-Picture or Background Audio is active
-    DisposableEffect(lifecycleOwner) {
+    DisposableEffect(lifecycleOwner, isYouTubeSession) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_STOP -> {
@@ -770,7 +770,8 @@ fun PlayerScreen(
             .background(Color.Black)
             .onPreviewKeyEvent { keyEvent ->
                 if (keyEvent.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
-                if (showSubtitleSheet || showAudioQualitySheet || showTracksSheet || showM3uSheet || showJsonSheet ||
+                if (effectivePlaybackState.errorMessage != null || showSubtitleSheet ||
+                    showAudioQualitySheet || showTracksSheet || showM3uSheet || showJsonSheet ||
                     showSeriesSheet || showSpeedMenu || showVolumeBoostDialog || showBrightnessPanel ||
                     showResizePanel || showSubtitlePositionPanel
                 ) {
@@ -827,7 +828,7 @@ fun PlayerScreen(
                     Key.DirectionLeft -> {
                         if (!controlsVisible && !isLocked) {
                             val sec = latestSeekIntervalSec.value
-                            onSeekBy(-sec * 1_000L)
+                            effectiveSeekBy(-sec * 1_000L)
                             triggerSeekFeedback(-sec)
                             true
                         } else false
@@ -835,7 +836,7 @@ fun PlayerScreen(
                     Key.DirectionRight -> {
                         if (!controlsVisible && !isLocked) {
                             val sec = latestSeekIntervalSec.value
-                            onSeekBy(sec * 1_000L)
+                            effectiveSeekBy(sec * 1_000L)
                             triggerSeekFeedback(sec)
                             true
                         } else false
@@ -869,20 +870,26 @@ fun PlayerScreen(
         )
 
         if (isYouTubeSession && session != null && !session.youtubeVideoId.isNullOrBlank()) {
-            YouTubePlayerSurfaceHost(
-                videoId = session.youtubeVideoId,
-                title = session.title,
-                channelOrArtist = session.channelOrArtist,
-                posterUrl = session.posterUrl,
-                isYouTubeMusic = session.isYouTubeMusic,
-                startPositionMs = session.startPositionMs,
-                sessionGeneration = session.sessionGeneration,
-                controller = youtubeController,
-                onPlaybackUpdate = onYouTubePlaybackUpdate,
-                onPlaybackEnded = onYouTubePlaybackEnded,
-                onPlaybackError = onYouTubePlaybackError,
-                modifier = Modifier.fillMaxSize()
-            )
+            // A failed iframe can keep showing a sign-in prompt and consuming D-pad events.
+            // Dispose it so only the recovery card remains and Retry creates a new player.
+            if (effectivePlaybackState.errorMessage == null) {
+                YouTubePlayerSurfaceHost(
+                    videoId = session.youtubeVideoId,
+                    title = session.title,
+                    channelOrArtist = session.channelOrArtist,
+                    posterUrl = session.posterUrl,
+                    isYouTubeMusic = session.isYouTubeMusic,
+                    startPositionMs = session.startPositionMs,
+                    sessionGeneration = session.sessionGeneration,
+                    controller = youtubeController,
+                    onPlaybackUpdate = onYouTubePlaybackUpdate,
+                    onPlaybackEnded = onYouTubePlaybackEnded,
+                    onPlaybackError = onYouTubePlaybackError,
+                    modifier = Modifier.fillMaxSize()
+                )
+            } else if (showYouTubeLink) {
+                YouTubeLinkDialog(session.youtubeVideoId) { showYouTubeLink = false }
+            }
         } else {
             PlayerVideoSurfaceHost(
                 player = player,
@@ -973,6 +980,13 @@ fun PlayerScreen(
             onPlayUpNextNow = onPlayUpNextNow,
             onDismissUpNext = onDismissUpNext,
             onRetryFormat = onRetryFormat,
+            onPlayOfflineDemo = onPlayOfflineDemo,
+            onOpenYouTube = {
+                val videoId = session?.youtubeVideoId.orEmpty()
+                if (com.example.player.YouTubeUrlParser.isValidVideoId(videoId)) {
+                    showYouTubeLink = !openYouTube(context, videoId)
+                }
+            },
             onRetryWithDecoderMode = onRetryWithDecoderMode,
             onSkipBadSegment = onSkipBadSegment,
             onHandleExit = handleExit,
@@ -983,7 +997,7 @@ fun PlayerScreen(
 
         // Controls Overlay
         AnimatedVisibility(
-            visible = controlsVisible && !showResizePanel && !showSubtitlePositionPanel && !isInPipMode && playbackState.errorMessage == null,
+            visible = controlsVisible && !showResizePanel && !showSubtitlePositionPanel && !isInPipMode && effectivePlaybackState.errorMessage == null,
             enter = fadeIn(),
             exit = fadeOut(),
             modifier = Modifier.fillMaxSize()
@@ -1414,7 +1428,6 @@ fun PlayerScreen(
         onOpenDownloads = onOpenDownloads,
         onSelectM3uEntry = onSelectM3uEntry,
         onLoadEpgUrl = onLoadEpgUrl,
-        resolveChannelEpg = resolveChannelEpg,
         onToggleFavoriteM3uEntry = onToggleFavoriteM3uEntry,
         onRefreshJsonPlaylist = onRefreshJsonPlaylist,
         onSelectJsonItem = onSelectJsonItem,

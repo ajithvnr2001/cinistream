@@ -408,9 +408,7 @@ class AutoSyncEngineTest {
         assertEquals(AutoSyncStatus.DISABLED, disabledSnap.status)
         assertNull(AutoSyncAlertPolicy.computeBannerKey(disabledSnap, autoSyncEnabled = true))
 
-        // 6. Verify v50 version bump
-        assertEquals(53, BuildConfig.VERSION_CODE)
-        assertEquals("1.53", BuildConfig.VERSION_NAME)
+        assertReleaseMetadata()
     }
 
     // --- Minimal Matroska EBML encoder helpers for deterministic binary parser tests ---

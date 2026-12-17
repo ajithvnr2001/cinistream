@@ -514,8 +514,5 @@ class S3StorageIntegrationTest {
     }
 
     @Test
-    fun versionMetadata_isBumpedToV53() {
-        assertEquals(53, BuildConfig.VERSION_CODE)
-        assertEquals("1.53", BuildConfig.VERSION_NAME)
-    }
+    fun buildConfig_matchesRelease() = assertReleaseMetadata()
 }

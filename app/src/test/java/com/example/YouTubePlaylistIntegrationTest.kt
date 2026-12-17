@@ -617,8 +617,12 @@ class YouTubePlaylistIntegrationTest {
         assertTrue(sanitizedHtml.contains(DEFAULT_YOUTUBE_APP_ORIGIN))
 
         assertTrue(mapYouTubeIframeError(100).second)
-        assertTrue(mapYouTubeIframeError(101).second)
-        assertTrue(mapYouTubeIframeError(150).second)
+        for (code in listOf(101, 150)) {
+            val (message, restricted) = mapYouTubeIframeError(code)
+            assertTrue(restricted)
+            assertTrue(message.contains(code.toString()))
+            assertFalse(message.contains("uploader", ignoreCase = true))
+        }
         assertTrue(mapYouTubeIframeError(152).second)
         assertTrue(mapYouTubeIframeError(152).first.contains("152"))
         assertFalse(mapYouTubeIframeError(153).second)
@@ -813,10 +817,7 @@ class YouTubePlaylistIntegrationTest {
     // ==================== 6. VERSION METADATA CHECK ====================
 
     @Test
-    fun versionMetadata_isBumpedToV53() {
-        assertEquals(53, BuildConfig.VERSION_CODE)
-        assertEquals("1.53", BuildConfig.VERSION_NAME)
-    }
+    fun buildConfig_matchesRelease() = assertReleaseMetadata()
 
     @Test
     fun liveSmokeTest_whenEnvVarsProvided() = runBlocking {

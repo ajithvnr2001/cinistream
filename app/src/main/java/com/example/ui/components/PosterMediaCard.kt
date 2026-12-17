@@ -2,6 +2,7 @@ package com.example.ui.components
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -170,11 +171,11 @@ fun PosterStreamCard(
         modifier = Modifier
             .width(cardWidth)
             .tvFocusHighlight(shape = RoundedCornerShape(10.dp), focusedScale = 1.04f)
+            .clickable(onClick = onClick)
             .testTag(testTag),
         verticalArrangement = Arrangement.spacedBy(7.dp)
     ) {
         Surface(
-            onClick = onClick,
             modifier = Modifier
                 .fillMaxWidth()
                 .height(posterHeight),

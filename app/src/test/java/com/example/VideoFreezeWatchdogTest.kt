@@ -378,7 +378,7 @@ class VideoFreezeWatchdogTest {
         }
 
         val snap = watchdog.snapshot(nowMs)
-        assertTrue("Expected live rendered FPS around 24 fps, got ${snap.renderedFps}", snap.renderedFps in 18f..32f)
+        assertEquals(24f, snap.renderedFps, 0.01f)
         assertTrue("Expected statusSummary to contain 'OK' and 'fps', got ${snap.statusSummary}", snap.statusSummary.contains("OK") && snap.statusSummary.contains("fps"))
         assertFalse(snap.isFreezeDetected)
     }
@@ -712,8 +712,5 @@ class VideoFreezeWatchdogTest {
     }
 
     @Test
-    fun buildVersionIsV151() {
-        assertEquals(53, BuildConfig.VERSION_CODE)
-        assertEquals("1.53", BuildConfig.VERSION_NAME)
-    }
+    fun buildConfig_matchesRelease() = assertReleaseMetadata()
 }

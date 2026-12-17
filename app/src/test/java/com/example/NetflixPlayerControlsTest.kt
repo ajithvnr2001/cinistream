@@ -412,8 +412,7 @@ class NetflixPlayerControlsTest {
         assertNull(selectedVideo)
         assertEquals(true, nightToggled)
         assertEquals(1, openedMore)
-        assertEquals(53, BuildConfig.VERSION_CODE)
-        assertEquals("1.53", BuildConfig.VERSION_NAME)
+        assertReleaseMetadata()
     }
 
     @Test

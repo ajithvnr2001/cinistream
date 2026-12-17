@@ -6,6 +6,7 @@ import androidx.media3.common.C
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.TransferListener
 import java.io.ByteArrayOutputStream
 import java.io.IOException
@@ -426,6 +427,7 @@ class HlsSegmentIndex {
  * while the background worker continues streaming the rest of the segment in 32 KB chunks —
  * eliminating v1.17's blocking "wait for 100% or discard" stalls!
  */
+@OptIn(UnstableApi::class)
 class StreamingPrefetchEntry(val url: String) {
     private val lock = Object()
     private val chunks = ArrayList<ByteArray>(32)
@@ -1421,11 +1423,7 @@ private class ParallelPrefetchDataSource(
     private fun openProgressiveRange(dataSpec: DataSpec, chunkSize: Long): Long? {
         val uri = dataSpec.uri
         val startPos = dataSpec.position.coerceAtLeast(0L)
-        val firstChunkSpec = DataSpec.Builder()
-            .setUri(uri)
-            .setPosition(startPos)
-            .setLength(chunkSize)
-            .build()
+        val firstChunkSpec = dataSpec.buildUpon().setLength(chunkSize).build()
 
         return try {
             val openedLen = upstream.open(firstChunkSpec)
@@ -1474,7 +1472,12 @@ private class ParallelPrefetchDataSource(
             responseHeaders = headers
 
             (requestedEnd - startPos).coerceAtLeast(0L)
-        } catch (_: Exception) {
+        } catch (error: Exception) {
+            // An unavailable or rate-limited server didn't reject the Range syntax. Let the
+            // shared retry policy see its status and Retry-After before sending another GET.
+            if (error is HttpDataSource.InvalidResponseCodeException &&
+                error.responseCode != 400 && error.responseCode != 416
+            ) throw error
             runCatching { upstream.close() }
             null
         }

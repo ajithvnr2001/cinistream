@@ -270,6 +270,17 @@ class JsonPlaylistAndImdbTest {
         )
 
         val parsedSuggestion = client.parseSuggestionJson(suggestionJson, expectedImdbId = "tt1772240")
+        assertNull(client.parseSuggestionJson(suggestionJson, expectedImdbId = "tt9999999"))
+        assertNull(client.parseSuggestionJson(suggestionJson, titleQuery = "QA Seasons", isSeries = true))
+        val remakes = """{"d":[
+            {"id":"tt1111111","l":"The Example","qid":"movie","y":1999},
+            {"id":"tt2222222","l":"The Example","qid":"movie","y":2021},
+            {"id":"tt3333333","l":"The Example","qid":"tvSeries","y":2021}
+        ]}"""
+        assertNull(client.parseSuggestionJson(remakes, titleQuery = "The Example"))
+        assertNull(client.parseSuggestionJson(remakes, titleQuery = "The Example", preferredYear = "2024"))
+        assertEquals("tt2222222", client.parseSuggestionJson(remakes, titleQuery = "The.Example", preferredYear = "2021")?.imdbId)
+        assertEquals("tt3333333", client.parseSuggestionJson(remakes, titleQuery = "The Example", isSeries = true)?.imdbId)
         assertNotNull(parsedSuggestion)
         assertEquals("tt1772240", parsedSuggestion?.imdbId)
         assertEquals("2011", parsedSuggestion?.year)

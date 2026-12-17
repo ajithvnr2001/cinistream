@@ -215,10 +215,7 @@ class AudioSyncNumericInputTest {
     }
 
     @Test
-    fun buildConfig_matchesVersion39() {
-        assertEquals(53, BuildConfig.VERSION_CODE)
-        assertEquals("1.53", BuildConfig.VERSION_NAME)
-    }
+    fun buildConfig_matchesRelease() = assertReleaseMetadata()
 
     private fun createStubAudioSink(positionUsProvider: () -> Long): AudioSink =
         object : AudioSink {

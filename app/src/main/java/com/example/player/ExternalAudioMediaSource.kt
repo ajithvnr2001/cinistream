@@ -254,7 +254,10 @@ object PlaylistAudioResolver {
                 okHttpClient = okHttpClient,
                 headers = headers
             )
-            resolvedPairs.add(spec to track)
+            val language = spec.language?.trim()?.replace('_', '-')?.takeIf {
+                it.isNotEmpty() && !it.equals("und", true) && Locale.forLanguageTag(it).language.isNotEmpty()
+            }
+            resolvedPairs.add(spec to track.copy(language = language))
         }
         if (resolvedPairs.isEmpty()) return ResolvedPlaylistAudioBundle()
 
@@ -394,8 +397,11 @@ class AudioOnlyFilteringMediaPeriod(
 
             val taggedFormats = Array(origGroup.length) { trackIdx ->
                 val f = origGroup.getFormat(trackIdx)
-                val baseOrigLabel = f.label?.takeIf { it.isNotBlank() }
-                    ?: f.language?.let { lang ->
+                // A sidecar's muxer tag is often a default (e.g. eng). A playlist's explicit
+                // language describes the dub the author intended and must match the header.
+                val language = externalAudio.language ?: f.language
+                val baseOrigLabel = f.label?.takeIf { it.isNotBlank() && externalAudio.language == null }
+                    ?: language?.let { lang ->
                         Locale.forLanguageTag(lang).displayLanguage.takeIf { d ->
                             d.isNotBlank() && !d.equals("und", ignoreCase = true)
                         }
@@ -414,6 +420,7 @@ class AudioOnlyFilteringMediaPeriod(
                 }
                 f.buildUpon()
                     .setId(ExternalAudioTrack.taggedTrackId(externalAudio.id, audioGroupOrdinal, trackIdx))
+                    .setLanguage(language)
                     .setLabels(emptyList())
                     .setLabel(displayLabel)
                     .build()

@@ -173,7 +173,7 @@ internal fun PlayerStatsCard(
                     if (!stats.isLocalSource && stats.networkTransportLabel.isNotBlank()) {
                         val isQuic = stats.networkTransportLabel.contains("HTTP/3")
                         val transportAccent = if (isQuic) SubtitleEmerald else Color(0xFF7DD3FC)
-                        val shortBadge = if (isQuic) "HTTP/3" else "HTTP/2"
+                        val shortBadge = stats.networkTransportLabel.substringBefore(" (")
                         Surface(
                             shape = RoundedCornerShape(4.dp),
                             color = transportAccent.copy(alpha = 0.18f),
@@ -409,7 +409,11 @@ internal fun PlayerStatsCard(
                     maxLines = 1
                 )
                 Text(
-                    text = stats.videoFreezeStatusLabel.ifBlank { "OK" },
+                    text = when {
+                        stats.videoFreezeStatus != VideoFreezeStatus.HEALTHY -> stats.videoFreezeStatusLabel
+                        stats.renderedFirstFrame -> "${stats.renderedBuffers} rendered · ${stats.videoFreezeStatusLabel}"
+                        else -> "Waiting for first frame"
+                    },
                     fontFamily = JetBrainsMonoFamily,
                     fontWeight = FontWeight.Medium,
                     fontSize = valueFontSize,

@@ -358,11 +358,12 @@ class VideoFreezeWatchdog(
             lastCallbackFrameCount = safeCallbackCount
             lastDroppedFrameCount = safeDroppedCount
             lastPlaybackPosMs = safePosMs
-            lastSampleElapsedMs = nowElapsedMs
-
+            // A frame delta covers the interval starting at the previous tick. Using the end
+            // timestamp overstates FPS by one tick (e.g. ~29 fps for a 24 fps source).
             if (effectiveFrames > 0L) {
-                fpsSamples.addLast(nowElapsedMs to effectiveFrames)
+                fpsSamples.addLast(lastSampleElapsedMs to effectiveFrames)
             }
+            lastSampleElapsedMs = nowElapsedMs
             pruneFpsLocked(nowElapsedMs)
 
             val rollingFps = computeRenderedFpsLocked(nowElapsedMs)
@@ -625,11 +626,7 @@ class VideoFreezeWatchdog(
         if (fpsSamples.isEmpty()) return 0f
         val totalFrames = fpsSamples.sumOf { it.second }
         if (totalFrames <= 0L) return 0f
-        val spanMs = if (fpsSamples.size >= 2) {
-            (nowElapsedMs - fpsSamples.first().first).coerceIn(500L, FPS_WINDOW_MS)
-        } else {
-            1_000L
-        }
+        val spanMs = (nowElapsedMs - fpsSamples.first().first).coerceIn(500L, FPS_WINDOW_MS)
         return totalFrames.toFloat() / (spanMs.toFloat() / 1_000f)
     }
 

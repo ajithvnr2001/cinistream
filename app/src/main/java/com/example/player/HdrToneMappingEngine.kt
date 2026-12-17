@@ -621,6 +621,7 @@ object HevcBitstreamHdrInspector {
  *    `matrix == 14` ICtCp, `Main 10 + Full Range` DV P5 fingerprint, DV RPU NAL type 62)
  * 4. Safe filename / URL / title release-tag heuristics when muxers stripped all color headers
  */
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 object HdrFormatClassifier {
 
     private val DV_PROFILE_5_REGEX = Regex("""\b(?:dvhe|dvh1|dav1|dvav)\.0?5\b""", RegexOption.IGNORE_CASE)

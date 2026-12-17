@@ -1,0 +1,37 @@
+name: Android verification
+
+on:
+  pull_request:
+  push:
+    branches: [main, 'release/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: android-actions/setup-android@v3
+      - run: sdkmanager 'platforms;android-36.1' 'build-tools;36.0.0'
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Test, lint and assemble both minified APKs
+        run: >-
+          ./gradlew --no-configuration-cache --max-workers=2
+          :app:testDebugUnitTest :app:lintDebug
+          :app:assemblePreview :app:lintPreview
+          :app:assembleSideload :app:lintSideload
+      - name: Verify Preview signature and summarize outputs
+        shell: bash
+        run: |
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify app/build/outputs/apk/preview/app-preview.apk
+          python3 scripts/release_report.py | tee -a "$GITHUB_STEP_SUMMARY"

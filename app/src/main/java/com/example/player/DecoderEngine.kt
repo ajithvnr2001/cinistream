@@ -113,15 +113,16 @@ object MultiCodecAbrPolicy {
      * On Android TVs, NextLib's CPU `FfmpegVideoRenderer` cannot decode HD video smoothly on
      * low-power ARM TV SoCs and crashes on shared `SurfaceView`s with
      * `BufferQueueProducer: connect: already connected (cur=1 req=2)` (`FfmpegDecoderException`).
-     * Keeping `FfmpegAudioRenderer` active for DTS/AC-3/E-AC-3/TrueHD while omitting
-     * `FfmpegVideoRenderer` on TV ensures hardware `MediaCodecVideoRenderer` (Amlogic/MediaTek/
-     * Realtek OMX + platform `OMX.google` SW fallback) always owns the TV `SurfaceView`.
+     * Keep platform video on ARM TVs and any stationary surface. Modern native x86_64 TVs
+     * can fall back to FFmpeg for Main 10 when the only platform HEVC decoder is 8-bit.
+     * The audio renderer is independent of this decision.
      */
     fun shouldRegisterFfmpegVideoRenderer(
         isTelevisionDevice: Boolean,
-        useStationarySurfacePolicy: Boolean = false
+        useStationarySurfacePolicy: Boolean = false,
+        nativeX64: Boolean = false
     ): Boolean {
-        return !isTelevisionDevice && !useStationarySurfacePolicy
+        return !useStationarySurfacePolicy && (!isTelevisionDevice || nativeX64)
     }
 
     /**
@@ -142,6 +143,7 @@ object MultiCodecAbrPolicy {
     /**
      * Preferred video MIME order for `DefaultTrackSelector.Parameters.Builder.setPreferredVideoMimeTypes`.
      */
+    @OptIn(UnstableApi::class)
     fun preferredVideoMimeTypes(preferH264Ladder: Boolean): Array<String> {
         return if (preferH264Ladder) {
             arrayOf(
@@ -178,7 +180,6 @@ object MultiCodecAbrPolicy {
  * Pure, unit-testable helper for Media3 codec classification, failure detection, and ordering.
  */
 object DecoderFallbackHelper {
-
     private val CODEC_NAME_REGEX = Regex(
         pattern = """\b((?:c2|omx)\.[a-z0-9_.-]+|ffmpeg[a-z0-9_.-]*|libffmpeg[a-z0-9_.-]*|dav1d[a-z0-9_.-]*)\b""",
         option = RegexOption.IGNORE_CASE
@@ -189,6 +190,7 @@ object DecoderFallbackHelper {
      * manifest parsing (`#EXTM3U` `ParserException`). Such errors MUST NEVER trigger video decoder
      * blocklisting or HW -> SW fallback.
      */
+    @OptIn(UnstableApi::class)
     fun isNetworkOrManifestError(error: PlaybackException): Boolean {
         when (error.errorCode) {
             PlaybackException.ERROR_CODE_IO_UNSPECIFIED,
@@ -484,8 +486,14 @@ class SmartMediaCodecSelector(
     private val blockedCodecNamesProvider: () -> Set<String>,
     private val preferExternalFfmpegVideoProvider: () -> Boolean = { false },
     private val hasFfmpegFallbackProvider: () -> Boolean = { false },
-    private val preferHevcForDolbyVisionProvider: () -> Boolean = { false }
+    private val preferHevcForDolbyVisionProvider: () -> Boolean = { false },
+    private val useEmulatorAvcWorkaround: Boolean = false
 ) : MediaCodecSelector {
+
+    internal fun useNativeAvc(mimeType: String, secure: Boolean, tunneling: Boolean): Boolean =
+        useEmulatorAvcWorkaround && modeProvider() == VideoDecoderMode.AUTO &&
+            mimeType == MimeTypes.VIDEO_H264 && !secure && !tunneling &&
+            blockedCodecNamesProvider().isEmpty() && hasFfmpegFallbackProvider()
 
     override fun getDecoderInfos(
         mimeType: String,
@@ -503,6 +511,8 @@ class SmartMediaCodecSelector(
         if (isVideo && !requiresSecureDecoder && preferExternalFfmpegVideoProvider()) {
             return mutableListOf()
         }
+
+        if (useNativeAvc(mimeType, requiresSecureDecoder, requiresTunnelingDecoder)) return mutableListOf()
 
         val primaryInfos = MediaCodecSelector.DEFAULT.getDecoderInfos(
             mimeType,

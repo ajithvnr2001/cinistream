@@ -67,6 +67,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -387,11 +388,11 @@ private fun NetflixSeekIntervalButton(
         label = "netflixSeekBorderAlpha"
     )
 
-    val cd = if (isForward) {
-        stringResource(R.string.cd_forward_seconds, intervalSeconds)
-    } else {
-        stringResource(R.string.cd_rewind_seconds, intervalSeconds)
-    }
+    val cd = pluralStringResource(
+        if (isForward) R.plurals.cd_forward_seconds else R.plurals.cd_rewind_seconds,
+        intervalSeconds,
+        intervalSeconds
+    )
 
     Box(
         modifier = Modifier

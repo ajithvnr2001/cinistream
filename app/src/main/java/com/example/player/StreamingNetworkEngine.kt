@@ -20,6 +20,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.chromium.net.CronetEngine
 import org.chromium.net.CronetProvider
+import org.chromium.net.RequestFinishedInfo
 import java.io.FileNotFoundException
 import java.net.Inet4Address
 import java.net.InetAddress
@@ -137,6 +138,8 @@ class FastDnsResolver(
 @OptIn(UnstableApi::class)
 class FastStreamingLoadErrorHandlingPolicy : DefaultLoadErrorHandlingPolicy(MIN_RETRY_COUNT) {
 
+    @Volatile var hasNextMirror = false
+
     companion object {
         const val MIN_RETRY_COUNT: Int = 4
         const val FIRST_RETRY_DELAY_MS: Long = 500L
@@ -161,6 +164,22 @@ class FastStreamingLoadErrorHandlingPolicy : DefaultLoadErrorHandlingPolicy(MIN_
             // Fail fast on permanent client/auth/not-found errors so CDN mirror failover activates immediately
             if (code in 400..499 && code != 408 && code != 429) {
                 return C.TIME_UNSET
+            }
+            // A second 5xx on a mirrored source spends this origin's budget. Changing the
+            // client cannot fix a server status. Never send an early retry after Retry-After.
+            if (hasNextMirror && (code == 429 || code in 500..599 && loadErrorInfo.errorCount >= 2)) {
+                return C.TIME_UNSET
+            }
+            if (loadErrorInfo.errorCount > MIN_RETRY_COUNT) return C.TIME_UNSET
+            if (code == 429 || code == 503) {
+                val retryAfter = exception.headerFields.entries
+                    .firstOrNull { it.key.equals("Retry-After", ignoreCase = true) }?.value?.firstOrNull()
+                if (retryAfter != null) {
+                    if (hasNextMirror) return C.TIME_UNSET
+                    // Long or date-form hints are left to manual retry rather than capped early.
+                    val seconds = retryAfter.trim().toLongOrNull()?.takeIf { it in 0..30 } ?: return C.TIME_UNSET
+                    return (seconds * 1_000L).coerceAtLeast(FIRST_RETRY_DELAY_MS)
+                }
             }
         }
         return when (loadErrorInfo.errorCount) {
@@ -327,7 +346,8 @@ class AdaptiveHttpDataSourceFactory(
     private val transportModeProvider: () -> NetworkTransportMode = { NetworkTransportMode.AUTO },
     private val cronetDemotedProvider: () -> Boolean = { false },
     private val forceOkHttpProvider: () -> Boolean = { false },
-    private val cronetExecutor: ExecutorService = StreamingNetworkEngine.cronetExecutor
+    private val cronetExecutor: ExecutorService = StreamingNetworkEngine.cronetExecutor,
+    val observations: TransportObservations = TransportObservations()
 ) : HttpDataSource.Factory {
 
     @Volatile
@@ -340,6 +360,18 @@ class AdaptiveHttpDataSourceFactory(
     private var cachedCronetFactory: CronetDataSource.Factory? = null
 
     private val lock = Any()
+    private val finishedListener = object : RequestFinishedInfo.Listener(cronetExecutor) {
+        override fun onRequestFinished(info: RequestFinishedInfo) {
+            val response = info.responseInfo ?: return
+            observations.record(response.url, response.negotiatedProtocol, "Cronet")
+        }
+    }
+
+    fun release() = synchronized(lock) {
+        cachedCronetEngine?.removeRequestFinishedListener(finishedListener)
+        cachedCronetEngine = null
+        cachedCronetFactory = null
+    }
 
     override fun setDefaultRequestProperties(defaultRequestProperties: Map<String, String>): HttpDataSource.Factory {
         val copy = defaultRequestProperties.toMap()
@@ -381,11 +413,7 @@ class AdaptiveHttpDataSourceFactory(
     fun isUsingCronet(): Boolean = shouldUseCronet()
 
     fun activeTransportLabel(): String {
-        return if (shouldUseCronet()) {
-            StreamingNetworkEngine.TRANSPORT_HTTP3_CRONET
-        } else {
-            StreamingNetworkEngine.TRANSPORT_HTTP2_OKHTTP
-        }
+        return observations.label ?: if (shouldUseCronet()) "Cronet" else "OkHttp"
     }
 
     private fun getOrCreateCronetFactory(engine: CronetEngine): CronetDataSource.Factory {
@@ -410,6 +438,8 @@ class AdaptiveHttpDataSourceFactory(
                     }
                 }
                 .also {
+                    cachedCronetEngine?.removeRequestFinishedListener(finishedListener)
+                    engine.addRequestFinishedListener(finishedListener)
                     cachedCronetEngine = engine
                     cachedCronetFactory = it
                 }
@@ -426,9 +456,6 @@ class AdaptiveHttpDataSourceFactory(
  */
 @OptIn(UnstableApi::class)
 object StreamingNetworkEngine {
-
-    const val TRANSPORT_HTTP3_CRONET = "HTTP/3 · QUIC (Cronet)"
-    const val TRANSPORT_HTTP2_OKHTTP = "HTTP/2 (OkHttp)"
 
     private const val PREWARM_COOLDOWN_MS = 60_000L
     private const val MAX_PREWARM_HOSTS = 32
@@ -514,11 +541,18 @@ object StreamingNetworkEngine {
         cronetDemotedProvider: () -> Boolean = { false },
         forceOkHttpProvider: () -> Boolean = { false }
     ): AdaptiveHttpDataSourceFactory {
-        val okHttpFactory = OkHttpDataSource.Factory(okHttpClient)
+        val observations = TransportObservations()
+        val mediaClient = okHttpClient.newBuilder().addNetworkInterceptor { chain ->
+            chain.proceed(chain.request()).also { response ->
+                observations.record(response.request.url.toString(), response.protocol.toString(), "OkHttp")
+            }
+        }.build()
+        val okHttpFactory = OkHttpDataSource.Factory(mediaClient)
             .setUserAgent(userAgent)
             .setTransferListener(transferListener)
         return AdaptiveHttpDataSourceFactory(
             okHttpFactory = okHttpFactory,
+            observations = observations,
             transferListener = transferListener,
             transportModeProvider = transportModeProvider,
             cronetDemotedProvider = cronetDemotedProvider,

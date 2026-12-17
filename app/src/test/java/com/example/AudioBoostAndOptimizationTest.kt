@@ -289,7 +289,7 @@ class AudioBoostAndOptimizationTest {
             com.example.player.StreamingNetworkEngine.extractOriginRootUrl("content://media/external/video/42")
         )
 
-        // AdaptiveHttpDataSourceFactory falls back cleanly to HTTP/2 OkHttp when Cronet is unavailable
+        // A client preference is not the negotiated protocol of a response.
         val okHttpFactory = androidx.media3.datasource.okhttp.OkHttpDataSource.Factory(okhttp3.OkHttpClient())
         val adaptive = com.example.player.AdaptiveHttpDataSourceFactory(
             okHttpFactory = okHttpFactory,
@@ -298,7 +298,7 @@ class AudioBoostAndOptimizationTest {
         )
         adaptive.setDefaultRequestProperties(mapOf("Referer" to "https://example.com"))
         assertEquals(
-            com.example.player.StreamingNetworkEngine.TRANSPORT_HTTP2_OKHTTP,
+            "OkHttp",
             adaptive.activeTransportLabel()
         )
         assertTrue(adaptive.createDataSource() is androidx.media3.datasource.okhttp.OkHttpDataSource)
@@ -407,7 +407,11 @@ class AudioBoostAndOptimizationTest {
             "${baseUrl}seg2.m4s" to seg2,
             "${baseUrl}seg3.m4s" to seg3
         )
-        val openCounts = java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicInteger>()
+        // The two-entry cache evicts in completion order, not playlist order. Block seg1 until
+        // seg0 and seg2 have filled it; a successful seg1 read must now be a real cache hit.
+        val neighborsCached = java.util.concurrent.CountDownLatch(2)
+        val middleCached = java.util.concurrent.CountDownLatch(1)
+        val nextCached = java.util.concurrent.CountDownLatch(1)
 
         val fakeUpstreamFactory = androidx.media3.datasource.DataSource.Factory {
             object : androidx.media3.datasource.DataSource {
@@ -420,7 +424,9 @@ class AudioBoostAndOptimizationTest {
 
                 override fun open(dataSpec: androidx.media3.datasource.DataSpec): Long {
                     val key = dataSpec.uri.toString()
-                    openCounts.computeIfAbsent(key) { java.util.concurrent.atomic.AtomicInteger(0) }.incrementAndGet()
+                    if (key == "${baseUrl}seg1.m4s" && !neighborsCached.await(5, java.util.concurrent.TimeUnit.SECONDS)) {
+                        throw java.io.IOException("Adjacent segments were not fetched in parallel")
+                    }
                     data = resources[key] ?: throw java.io.IOException("404 $key")
                     offset = dataSpec.position.toInt().coerceAtMost(data.size)
                     remaining = (data.size - offset).coerceAtLeast(0)
@@ -438,7 +444,13 @@ class AudioBoostAndOptimizationTest {
                 }
 
                 override fun getUri(): android.net.Uri? = currentUri
-                override fun close() {}
+                override fun close() {
+                    when (currentUri?.lastPathSegment) {
+                        "seg0.m4s", "seg2.m4s" -> neighborsCached.countDown()
+                        "seg1.m4s" -> middleCached.countDown()
+                        "seg3.m4s" -> nextCached.countDown()
+                    }
+                }
             }
         }
 
@@ -463,11 +475,8 @@ class AudioBoostAndOptimizationTest {
             }
             manifestDs.close()
 
-            // Wait for background workers to complete initial warm-up
-            val warmupDeadline = System.currentTimeMillis() + 2_000L
-            while ((openCounts["${baseUrl}seg1.m4s"]?.get() ?: 0) < 1 && System.currentTimeMillis() < warmupDeadline) {
-                Thread.sleep(25L)
-            }
+            assertTrue("Initial prefetch did not complete", middleCached.await(6, java.util.concurrent.TimeUnit.SECONDS))
+            assertEquals(2048L, manager.snapshotStats().cachedBytes)
 
             // Cache must never exceed hlsMaxCacheBytes
             assertTrue(
@@ -490,11 +499,7 @@ class AudioBoostAndOptimizationTest {
             assertEquals(1024, totalRead)
             assertEquals(2.toByte(), out[0])
 
-            val seg3Deadline = System.currentTimeMillis() + 2_000L
-            while ((openCounts["${baseUrl}seg3.m4s"]?.get() ?: 0) < 1 && System.currentTimeMillis() < seg3Deadline) {
-                Thread.sleep(25L)
-            }
-            assertTrue("seg3 must be prefetched in background after reading seg1", (openCounts["${baseUrl}seg3.m4s"]?.get() ?: 0) >= 1)
+            assertTrue("seg3 must be prefetched after reading seg1", nextCached.await(5, java.util.concurrent.TimeUnit.SECONDS))
             assertTrue("Prefetch hits should be recorded", manager.snapshotStats().cacheHits >= 1L)
 
             manager.resetSession()
@@ -557,7 +562,7 @@ class AudioBoostAndOptimizationTest {
                     videoTracks = emptyList(),
                     audioTracks = emptyList(),
                     preferredTransportMode = selectedMode,
-                    activeTransportLabel = com.example.player.StreamingNetworkEngine.TRANSPORT_HTTP2_OKHTTP,
+                    activeTransportLabel = "HTTP/2 (OkHttp)",
                     onSelectTransportMode = { selectedMode = it },
                     onDismiss = {},
                     onSelectVideoTrack = {},
@@ -908,7 +913,6 @@ class AudioBoostAndOptimizationTest {
             server.stop(0)
         }
 
-        assertEquals(53, BuildConfig.VERSION_CODE)
-        assertEquals("1.53", BuildConfig.VERSION_NAME)
+        assertReleaseMetadata()
     }
 }

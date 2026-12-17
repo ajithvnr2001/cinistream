@@ -486,7 +486,6 @@ private fun AudioTracksColumnContent(
             AudioQualityPickerRow(
                 title = track.label,
                 subtitle = buildString {
-                    if (track.isExternal) append("External · ")
                     if (track.detail.isNotBlank()) {
                         append(track.detail)
                     } else if (!track.language.isNullOrBlank()) {

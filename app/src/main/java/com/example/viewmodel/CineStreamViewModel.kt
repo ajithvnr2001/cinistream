@@ -13,6 +13,7 @@ import com.example.data.MediaHistoryRepository
 import com.example.data.SubtitlePrefsRepository
 import com.example.model.AspectRatioMode
 import com.example.model.CollectionMovie
+import com.example.model.EditionSource
 import com.example.model.EpisodeSortOrder
 import com.example.model.ExternalAudioTrack
 import com.example.model.ExternalSubtitle
@@ -528,6 +529,7 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
         playerManager.onSmartVpnFatalNetworkError = { reason ->
             handleSmartVpnFatalNetworkError(reason)
         }
+        playerManager.onEditionError = { reason -> _uiState.update { it.copy(toastMessage = reason) } }
         playerManager.onExternalAudioLoadFailed = { failedAudio, reason ->
             _uiState.update { state ->
                 val updatedSession = state.activeSession?.let { s ->
@@ -2859,7 +2861,8 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
         playlistId: String? = null,
         youtubeVideoId: String? = null,
         isYouTubeMusic: Boolean = false,
-        channelOrArtist: String? = null
+        channelOrArtist: String? = null,
+        resumeSession: Boolean = false
     ) {
         val parsedYt = YouTubeUrlParser.parse(sourceUri)
         val resolvedYtVideoId = youtubeVideoId ?: parsedYt?.videoId
@@ -2920,6 +2923,7 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
             playerManager.setEmbeddedSubtitleDelayMs(restoredSubOffset, realignPlayback = false)
         } else {
             youtubeSessionGeneration++
+            playerManager.clearEditionSession()
             playerManager.stopAndTrimBuffers()
             _youtubePlaybackState.value = PlayerPlaybackState(isBuffering = true)
             _youtubeProgressState.value = PlaybackProgressState(currentPositionMs = startPos)
@@ -2994,7 +2998,8 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
                 headers = headers,
                 externalAudios = initialExternalAudios,
                 autoSelectAudioId = autoSelectAudioId,
-                mediaTitle = title
+                mediaTitle = title,
+                preserveSession = resumeSession
             )
         }
 
@@ -3083,16 +3088,50 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
             format = updatedSession.format,
             externalSubtitles = resolvedPairs,
             startPositionMs = resumePos,
-            autoPlay = true,
+            autoPlay = playerManager.player.playWhenReady,
             autoSelectSubtitleId = newSub.id,
             mirrors = updatedSession.mirrors,
             headers = updatedSession.headers,
             externalAudios = updatedSession.externalAudios,
             autoSelectAudioId = playerManager.selectedExternalAudioId,
-            mediaTitle = updatedSession.title
+            mediaTitle = updatedSession.title,
+            preserveSession = true
         )
 
         historyRepo.saveAttachedSubtitle(updatedSession.sourceUri, newSub)
+    }
+
+    fun attachEditionB(source: EditionSource) {
+        if (_uiState.value.activeSession?.isYouTube == false) playerManager.attachEditionB(source)
+    }
+
+    fun removeEditionB() = playerManager.removeEditionB()
+
+    private var editionDocumentRequest: Pair<ActiveMediaSession, Boolean>? = null
+
+    fun beginEditionDocument() {
+        val session = _uiState.value.activeSession ?: return
+        editionDocumentRequest = session to playerManager.player.playWhenReady
+        // Prevent automatic PiP when the Android document picker takes focus.
+        playerManager.pause()
+    }
+
+    fun finishEditionDocument(uri: Uri?, pickerUnavailable: Boolean = false) {
+        val (session, resume) = editionDocumentRequest ?: return
+        editionDocumentRequest = null
+        viewModelScope.launch {
+            val name = uri?.let { withContext(Dispatchers.IO) { subtitleHelper.resolveDisplayName(it) } }
+            if (_uiState.value.activeSession !== session || !playerManager.hasLoadedMedia()) return@launch
+            if (resume) playerManager.player.play()
+            if (uri != null) {
+                // The document grant and B both belong to this session. No history entry or
+                // durable permission is needed for the second file.
+                val format = MediaFormatDetector.detectFormat(uri.toString(), name)
+                attachEditionB(EditionSource(name ?: "Local video", uri.toString(), format))
+            } else if (pickerUnavailable) {
+                _uiState.update { it.copy(toastMessage = "No file picker available. Use a link or a playlist movie.") }
+            }
+        }
     }
 
     fun loadExternalAudioUrlIntoPlayer(url: String, customLabel: String? = null) {
@@ -3150,7 +3189,8 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
                 headers = updatedSession.headers,
                 externalAudios = updatedAudios,
                 autoSelectAudioId = newAudio.id,
-                mediaTitle = updatedSession.title
+                mediaTitle = updatedSession.title,
+                preserveSession = true
             )
         }
     }
@@ -3184,7 +3224,8 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
                 headers = updatedSession.headers,
                 externalAudios = remaining,
                 autoSelectAudioId = playerManager.selectedExternalAudioId?.takeUnless { it == audioId },
-                mediaTitle = updatedSession.title
+                mediaTitle = updatedSession.title,
+                preserveSession = true
             )
         }
     }
@@ -3236,7 +3277,8 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
                     headers = updatedSession.headers,
                     externalAudios = updatedSession.externalAudios,
                     autoSelectAudioId = playerManager.selectedExternalAudioId,
-                    mediaTitle = updatedSession.title
+                    mediaTitle = updatedSession.title,
+                    preserveSession = true
                 )
             }
             historyRepo.saveSyncOffsets(
@@ -3405,7 +3447,8 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
                 headers = updated.headers,
                 externalAudios = updated.externalAudios,
                 autoSelectAudioId = playerManager.selectedExternalAudioId,
-                mediaTitle = updated.title
+                mediaTitle = updated.title,
+                preserveSession = true
             )
         }
     }
@@ -3539,7 +3582,8 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
                 playlistId = session.playlistId,
                 youtubeVideoId = session.youtubeVideoId,
                 isYouTubeMusic = session.isYouTubeMusic,
-                channelOrArtist = session.channelOrArtist
+                channelOrArtist = session.channelOrArtist,
+                resumeSession = true
             )
         }
     }

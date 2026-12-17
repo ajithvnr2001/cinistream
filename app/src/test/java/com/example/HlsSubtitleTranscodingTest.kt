@@ -2,14 +2,20 @@ package com.example
 
 import android.content.Context
 import android.net.Uri
+import android.os.Looper
 import androidx.media3.common.C
 import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
+import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.MergingMediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
+import androidx.media3.exoplayer.source.SilenceMediaSource
 import androidx.media3.exoplayer.source.SingleSampleMediaSource
+import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.extractor.Extractor
 import androidx.media3.extractor.ExtractorInput
 import androidx.media3.extractor.ExtractorOutput
@@ -20,6 +26,7 @@ import androidx.media3.extractor.text.DefaultSubtitleParserFactory
 import androidx.media3.extractor.text.SubtitleExtractor
 import androidx.test.core.app.ApplicationProvider
 import com.example.player.SubtitleMediaSourceBuilder
+import com.example.player.mergePlaybackSidecars
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -27,13 +34,66 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import java.io.File
+import java.util.concurrent.TimeUnit
 
 @UnstableApi
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [36])
 class HlsSubtitleTranscodingTest {
+
+    @Test fun reselectingLastCueRestoresCaptionAndPreservesTheMovieTail() = checkReselection(false)
+
+    @Test fun reselectingLastCueAlsoWorksInsideAnEditionMerge() = checkReselection(true)
+
+    private fun checkReselection(mixed: Boolean) {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val file = File.createTempFile("captions", ".srt", context.cacheDir)
+        val player = ExoPlayer.Builder(context).build()
+        // Let the playback thread and the test main looper exchange actual Media3 events.
+        fun await(stage: String, condition: () -> Boolean) {
+            val main = shadowOf(Looper.getMainLooper())
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(8)
+            while (!condition()) {
+                player.playerError?.let { throw it }
+                check(System.nanoTime() < deadline) { "Timed out at $stage: ${player.currentCues.cues}" }
+                main.idleFor(10, TimeUnit.MILLISECONDS)
+                Thread.yield()
+            }
+        }
+        fun caption() = player.currentCues.cues.singleOrNull()?.text?.toString()
+        fun disableText(disabled: Boolean) {
+            player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, disabled).build()
+        }
+        try {
+            file.writeText("1\n00:00:00,001 --> 00:00:40,000\nCaption from A\n")
+            val config = MediaItem.SubtitleConfiguration.Builder(Uri.fromFile(file))
+                .setMimeType(MimeTypes.APPLICATION_SUBRIP).setSelectionFlags(C.SELECTION_FLAG_DEFAULT).build()
+            val movie = mergePlaybackSidecars(
+                SilenceMediaSource(125_000_000), emptyList(), listOf(config),
+                DefaultDataSource.Factory(context), DefaultLoadErrorHandlingPolicy()
+            )
+            val source = if (mixed) MergingMediaSource(true, false, movie, SilenceMediaSource(125_000_000)) else movie
+            player.setMediaSource(source, 25_000L)
+            player.prepare()
+            await("initial caption") { player.playbackState == Player.STATE_READY && caption() == "Caption from A" }
+            disableText(true)
+            await("captions off") { !player.currentTracks.isTypeSelected(C.TRACK_TYPE_TEXT) && caption() == null }
+            disableText(false)
+            await("restored caption") { caption() == "Caption from A" }
+            assertEquals(25_000L, player.currentPosition)
+            assertEquals(125_000L, player.duration)
+            player.seekTo(80_000L)
+            await("beyond final cue") { player.playbackState == Player.STATE_READY && caption() == null }
+            assertEquals(80_000L, player.currentPosition)
+        } finally {
+            player.release()
+            file.delete()
+        }
+    }
 
     @Test
     fun subtitleMediaSourceBuilder_usesProgressiveSubtitleExtractorForSrtVttAssAndTtml() {

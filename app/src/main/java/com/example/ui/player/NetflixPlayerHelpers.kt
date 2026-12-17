@@ -74,19 +74,22 @@ object AudioQualityBadgeFormatter {
         hasActiveSubtitles: Boolean = false
     ): AudioQualitySummary {
         val selectedAudio = audioTracks.firstOrNull { it.isSelected }
-        val audioShort = resolveShortAudioCode(selectedAudio, isExternalAudioActive)
+        val audioCode = resolveShortAudioCode(selectedAudio, isExternalAudioActive)
+        val audioShort = selectedAudio?.edition?.let { "$it:$audioCode" } ?: audioCode
 
         val selectedVideoTracks = videoTracks.filter { it.isSelected }
-        val isQualityLocked = selectedVideoTracks.size == 1 && videoTracks.size > 1
-        val lockedTrack = if (isQualityLocked) selectedVideoTracks.first() else null
+        val selectedVideo = selectedVideoTracks.singleOrNull()
+        val isQualityLocked = selectedVideo != null && !selectedVideo.isAuto && videoTracks.size > 1
+        val lockedTrack = selectedVideo.takeIf { isQualityLocked }
 
-        val qualityShort = when {
+        val qualityCode = when {
             lockedTrack != null -> resolveShortQualityCode(lockedTrack, videoHeight)
             videoHeight >= 2160 -> "4K"
             videoHeight > 0 -> "${videoHeight}p"
             videoTracks.isNotEmpty() -> "Auto"
             else -> "HD"
         }
+        val qualityShort = selectedVideo?.edition?.let { "$it:$qualityCode" } ?: qualityCode
 
         val isMinimalFallback = audioTracks.isEmpty() && videoTracks.isEmpty() && videoHeight <= 0 && !isExternalAudioActive
         val combined = when {
@@ -127,7 +130,7 @@ object AudioQualityBadgeFormatter {
             }
         }
 
-        val labelWords = selectedAudio.label
+        val labelWords = selectedAudio.label.removePrefix("${selectedAudio.edition} · ")
             .trim()
             .split(Regex("""[\s·•\-/()]+"""))
             .filter { it.isNotBlank() }
@@ -170,7 +173,16 @@ object AudioQualityBadgeFormatter {
 
     fun formatResolutionHeadline(videoHeight: Int, videoTracks: List<TrackOption>): String {
         val selected = videoTracks.filter { it.isSelected }
-        val isAuto = selected.isEmpty() || selected.size > 1 || videoTracks.size <= 1
+        val active = selected.singleOrNull()
+        // In a mix, the summary and the checked row already identify the edition and
+        // the requested mode. Show just the current output size in the narrow column.
+        if (active?.edition != null) return when {
+            videoHeight >= 2160 -> "4K"
+            videoHeight > 0 -> "${videoHeight}p"
+            active.isAuto -> "Auto"
+            else -> resolveShortQualityCode(active, videoHeight)
+        }
+        val isAuto = active == null || videoTracks.size <= 1
         val heightLabel = when {
             videoHeight >= 2160 -> "4K (2160p)"
             videoHeight > 0 -> "${videoHeight}p"

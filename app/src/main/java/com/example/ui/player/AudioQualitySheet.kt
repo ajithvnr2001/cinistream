@@ -54,13 +54,17 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.model.TrackOption
 import com.example.player.AudioDelayMath
+import com.example.player.EditionMixState
 import com.example.ui.components.tvFocusHighlight
+import com.example.ui.components.tvSheetScrollBoundary
 import com.example.ui.theme.CinemaAmber
 import com.example.ui.theme.JetBrainsMonoFamily
 import com.example.ui.theme.ObsidianOutline
@@ -93,6 +97,8 @@ fun AudioQualitySheet(
     isExternalAudioActive: Boolean = false,
     audioDelayMs: Long = 0L,
     nightModeAudioEnabled: Boolean = false,
+    editionMix: EditionMixState = EditionMixState(),
+    onMixEditions: (() -> Unit)? = null,
     onSelectAudioTrack: (TrackOption) -> Unit,
     onSelectSubtitleTrack: (TrackOption) -> Unit = {},
     onDisableSubtitles: () -> Unit = {},
@@ -106,7 +112,10 @@ fun AudioQualitySheet(
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val firstFocusRequester = remember { FocusRequester() }
 
-    LaunchedEffect(Unit) {
+    // After adding B, return the remote to the selected audio rather than leaving it
+    // on the footer button, which has just changed from Mix editions to Remove B.
+    LaunchedEffect(editionMix.titleB, editionMix.loading, audioTracks.isEmpty()) {
+        if (editionMix.loading || audioTracks.isEmpty()) return@LaunchedEffect
         delay(100L)
         runCatching { firstFocusRequester.requestFocus() }
     }
@@ -130,6 +139,8 @@ fun AudioQualitySheet(
             isExternalAudioActive = isExternalAudioActive,
             audioDelayMs = audioDelayMs,
             nightModeAudioEnabled = nightModeAudioEnabled,
+            editionMix = editionMix,
+            onMixEditions = onMixEditions,
             firstFocusRequester = firstFocusRequester,
             onSelectAudioTrack = onSelectAudioTrack,
             onSelectSubtitleTrack = onSelectSubtitleTrack,
@@ -157,6 +168,8 @@ internal fun AudioQualitySheetContent(
     isExternalAudioActive: Boolean = false,
     audioDelayMs: Long = 0L,
     nightModeAudioEnabled: Boolean = false,
+    editionMix: EditionMixState = EditionMixState(),
+    onMixEditions: (() -> Unit)? = null,
     firstFocusRequester: FocusRequester = remember { FocusRequester() },
     onSelectAudioTrack: (TrackOption) -> Unit,
     onSelectSubtitleTrack: (TrackOption) -> Unit = {},
@@ -194,11 +207,12 @@ internal fun AudioQualitySheetContent(
 
     Column(
         modifier = Modifier
+            .tvSheetScrollBoundary()
             .fillMaxWidth()
             .padding(horizontal = 20.dp)
             .padding(bottom = 22.dp)
             .testTag("audio_quality_sheet"),
-        verticalArrangement = Arrangement.spacedBy(14.dp)
+        verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         // Header row: Combined icon + title + live active summary pill + close button
         Row(
@@ -226,9 +240,9 @@ internal fun AudioQualitySheetContent(
                 Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(
                         text = stringResource(R.string.audio_quality_sheet_title),
-                        style = MaterialTheme.typography.headlineSmall,
+                        style = MaterialTheme.typography.titleLarge,
                         color = MaterialTheme.colorScheme.onSurface,
-                        maxLines = 1,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis
                     )
                     Text(
@@ -260,6 +274,22 @@ internal fun AudioQualitySheetContent(
 
         HorizontalDivider(color = ObsidianOutline)
 
+        val editionStatus = when {
+            editionMix.error != null -> editionMix.error
+            editionMix.loading -> "Checking edition B…"
+            editionMix.titleB != null -> "B · ${editionMix.titleB}"
+            else -> null
+        }
+        if (editionStatus != null) {
+            Text(
+                editionStatus,
+                color = if (editionMix.error == null) StreamCyan else MaterialTheme.colorScheme.error,
+                style = MaterialTheme.typography.bodySmall,
+                maxLines = if (editionMix.error == null) 1 else 2,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+
         // Responsive 2-column side-by-side layout (flexes cleanly within short landscape phones
         // so the header & footer stay pinned while Audio and Resolution columns scroll independently)
         BoxWithConstraints(
@@ -267,7 +297,7 @@ internal fun AudioQualitySheetContent(
                 .fillMaxWidth()
                 .weight(1f, fill = false)
         ) {
-            val useSideBySide = maxWidth >= 340.dp
+            val useSideBySide = maxWidth >= 340.dp || (editionMix.titleB != null && maxWidth >= 308.dp)
             val boundedColumnHeight = if (maxHeight < 340.dp) maxHeight else 340.dp
 
             if (useSideBySide) {
@@ -314,7 +344,7 @@ internal fun AudioQualitySheetContent(
                     }
 
                     VerticalDivider(
-                        modifier = Modifier.heightIn(min = 120.dp, max = boundedColumnHeight),
+                        modifier = Modifier.heightIn(min = minOf(120.dp, boundedColumnHeight), max = boundedColumnHeight),
                         color = ObsidianOutline
                     )
 
@@ -394,9 +424,20 @@ internal fun AudioQualitySheetContent(
         // Footer: Quick link to full Playback & Tracks settings (CDN, Decoder, Sleep Timer, A-B Loop, etc.)
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.End,
+            horizontalArrangement = if (onMixEditions == null) Arrangement.End else Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
+            if (onMixEditions != null) {
+                OutlinedButton(
+                    onClick = onMixEditions,
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, StreamCyan),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                    modifier = Modifier.tvFocusHighlight(RoundedCornerShape(12.dp)).testTag("mix_editions")
+                ) {
+                    Text(if (editionMix.titleB == null) "Mix editions" else "Remove B", color = StreamCyan)
+                }
+            }
             OutlinedButton(
                 onClick = onOpenMoreSettings,
                 shape = RoundedCornerShape(12.dp),
@@ -415,7 +456,7 @@ internal fun AudioQualitySheetContent(
                 )
                 Spacer(Modifier.width(7.dp))
                 Text(
-                    text = stringResource(R.string.audio_quality_more_settings),
+                    text = if (onMixEditions == null) stringResource(R.string.audio_quality_more_settings) else "More settings",
                     style = MaterialTheme.typography.labelLarge,
                     color = MaterialTheme.colorScheme.onSurface
                 )
@@ -806,18 +847,19 @@ private fun VideoResolutionColumnContent(
         )
     }
 
-    val isAutoSelected = videoTracks.none { it.isSelected } || videoTracks.count { it.isSelected } > 1
-    AudioQualityPickerRow(
-        title = "Auto (Adaptive)",
-        subtitle = if (videoHeight > 0) "Currently ${videoHeight}p · Best for connection" else "Matches available bandwidth",
-        isSelected = isAutoSelected,
-        badgeText = "ABR",
-        accentColor = StreamCyan,
-        leadingAutoIcon = true,
-        focusRequester = null,
-        testTag = "audio_quality_video_auto",
-        onClick = { onSelectVideoTrack(null) }
-    )
+    if (videoTracks.none { it.edition != null }) {
+        AudioQualityPickerRow(
+            title = "Auto (Adaptive)",
+            subtitle = if (videoHeight > 0) "Currently ${videoHeight}p · Best for connection" else "Matches available bandwidth",
+            isSelected = videoTracks.count { it.isSelected } != 1,
+            badgeText = "ABR",
+            accentColor = StreamCyan,
+            leadingAutoIcon = true,
+            focusRequester = null,
+            testTag = "audio_quality_video_auto",
+            onClick = { onSelectVideoTrack(null) }
+        )
+    }
 
     if (videoTracks.isEmpty()) {
         if (videoHeight > 0) {
@@ -843,7 +885,8 @@ private fun VideoResolutionColumnContent(
                 subtitle = track.detail,
                 isSelected = isExplicitlySelected,
                 badgeText = if (track.label.contains("2160") || track.label.contains("4K", ignoreCase = true)) "4K" else null,
-                accentColor = CinemaAmber,
+                accentColor = if (track.isAuto) StreamCyan else CinemaAmber,
+                leadingAutoIcon = track.isAuto,
                 focusRequester = null,
                 testTag = "audio_quality_video_row_$idx",
                 onClick = { onSelectVideoTrack(track) }
@@ -878,6 +921,7 @@ private fun AudioQualityPickerRow(
             .minimumInteractiveComponentSize()
             .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
             .tvFocusHighlight(shape = RoundedCornerShape(12.dp))
+            .semantics { selected = isSelected }
             .testTag(testTag)
     ) {
         Row(

@@ -24,6 +24,21 @@ Start with `eg-playlist.json` for movies and series, `eg-playlist-v2.json` for c
 
 ---
 
+### Two editions of the same movie
+
+For **Mix editions**, list each edition as an ordinary movie with its own URL. Give the entries distinct titles so viewers can tell them apart. Example using placeholder URLs:
+
+```json
+[
+  {"title": "Ocean — HD English", "url": "https://a.example/ocean/master.m3u8"},
+  {"title": "Ocean — UHD multilingual", "url": "https://b.example/ocean/master.m3u8"}
+]
+```
+
+Play **Ocean — HD English**, open the audio and resolution sheet, choose **Mix editions** and select **Ocean — UHD multilingual** under **From your playlists**. A loaded JSON movie, collection film or direct M3U movie can be B. The picker deduplicates by URL, excludes A, and adds **Find a movie** for more than six choices. Live streams and YouTube entries cannot be mixed.
+
+The two sources must be the same cut. The player reads B's video qualities and audio tracks from B's media, using its own per-item headers. A remains the source for captions, separately attached audio, history and downloads. B is a temporary playback choice. If you only want an extra audio URL without a second video selector, use the external audio fields below.
+
 ## 2. Movie Collections / Franchises (`CollectionDetailSheet` — v1.36+)
 
 CineStream treats **Movie Collections** (trilogies, sagas, franchises, director box sets) as a dedicated first-class catalog type—distinct from TV Series—with **zero `S/E` episode badges**, per-film IMDb metadata, and one-tap franchise continuity.
@@ -285,4 +300,3 @@ CineStream v1.52 extends the existing catalog, series, and playback architecture
   - Setting optional **`YOUTUBE_API_KEY`** in the AI Studio **Secrets** panel (injected via `BuildConfig.YOUTUBE_API_KEY`; see `.env.example`) enables official **YouTube Data API v3** loading with multi-page `playlistItems` pagination (up to 20 pages / 1,000 items), batched `/videos` duration & exact `publishedAt` enrichment, and upfront `embeddable`/`privacyStatus` detection. Subject to Google Cloud project daily API quota (10,000 units/day default).
   - Without `YOUTUBE_API_KEY` (or if API quota is exhausted), CineStream falls back automatically to official keyless YouTube endpoints (**oEmbed** for single videos/tracks and the public **Atom RSS feed** for playlists, which YouTube caps at the ~15 most recent items without duration metadata).
 - **Playback restrictions:** Importing a title or playlist does not guarantee the provider will allow embedded playback. Codes 101 and 150 mean the embed was refused; they do not identify the reason. A playlist may advance to the next available item. For a standalone video or when no next item is available, **Retry** recreates the embedded player. **Open in YouTube** hands the link to an installed app or browser. If neither can open it, scan the QR code or use the displayed link.
-

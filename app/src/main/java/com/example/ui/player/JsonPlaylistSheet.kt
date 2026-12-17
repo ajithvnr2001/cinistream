@@ -63,6 +63,7 @@ import com.example.ui.components.ImdbBadgePill
 import com.example.ui.components.PosterImageThumbnail
 import com.example.ui.components.SubtitlePillBadge
 import com.example.ui.components.tvFocusHighlight
+import com.example.ui.components.tvSheetScrollBoundary
 import com.example.ui.home.JsonPlaylistSwitcherBar
 import com.example.ui.home.JsonPlaylistUrlInputDialog
 import com.example.ui.theme.CinemaAmber
@@ -182,6 +183,7 @@ fun JsonPlaylistSheet(
     ) {
         Column(
             modifier = Modifier
+                .tvSheetScrollBoundary()
                 .fillMaxWidth()
                 // A shrinking lazy list can move the sheet's expanded anchor past the
                 // hidden threshold. Keep the viewport stable as search results change.

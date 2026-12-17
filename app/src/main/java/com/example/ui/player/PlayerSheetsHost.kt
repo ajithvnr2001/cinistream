@@ -18,7 +18,10 @@ import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.pointer.pointerInput
@@ -364,6 +367,7 @@ internal fun PlayerModalSheetsHost(
     onApplyAutoSyncToSubtitles: ((Long) -> Unit)?,
     onSelectVideoTrack: (TrackOption?) -> Unit,
     onSelectAudioTrack: (TrackOption) -> Unit,
+    editionActions: EditionActions?,
     onSetVolumePercent: (Int) -> Unit,
     onVolumeHudPulse: () -> Unit,
     onLoadExternalAudioUrl: ((url: String, label: String?) -> Unit)?,
@@ -468,6 +472,7 @@ internal fun PlayerModalSheetsHost(
     }
 
     if (showAudioQualitySheet) {
+        var choosingB by remember(session?.sourceUri) { mutableStateOf(false) }
         AudioQualitySheet(
             audioTracks = playbackState.audioTracks,
             videoTracks = playbackState.videoTracks,
@@ -480,6 +485,13 @@ internal fun PlayerModalSheetsHost(
             isExternalAudioActive = playbackState.isExternalAudioActive,
             audioDelayMs = playbackState.audioDelayMs,
             nightModeAudioEnabled = nightModeAudioEnabled,
+            editionMix = playbackState.editionMix,
+            onMixEditions = if (editionActions == null || session == null) null else {
+                {
+                    if (playbackState.editionMix.titleB == null) choosingB = true else editionActions.remove()
+                    onInteraction()
+                }
+            },
             onSelectAudioTrack = { track ->
                 onSelectAudioTrack(track)
                 onInteraction()
@@ -508,6 +520,20 @@ internal fun PlayerModalSheetsHost(
                 onInteraction()
             }
         )
+        if (choosingB && editionActions != null && session != null) {
+            val catalog = remember(jsonPlaylists, jsonPlaylistItems, m3uEntries, session.sourceUri) {
+                editionCatalog(session.sourceUri, jsonPlaylists, jsonPlaylistItems, m3uEntries)
+            }
+            EditionPicker(
+                primaryTitle = session.title,
+                primaryUri = session.sourceUri,
+                live = playbackState.isLiveStream,
+                catalog = catalog,
+                onAttach = { choosingB = false; editionActions.attach(it) },
+                onPickFile = { choosingB = false; editionActions.pickFile() },
+                onDismiss = { choosingB = false }
+            )
+        }
     }
 
     if (showTracksSheet) {

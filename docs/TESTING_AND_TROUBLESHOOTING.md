@@ -26,6 +26,9 @@ CineStream uses **JUnit 4**, **Robolectric (`4.16.1`)**, and **Jetpack Compose U
 - `MainActivityLaunchTest`: cold launch, invalid URL → clear, invalid URL → replace.
 - `StreamRecoveryTest`: bounded TS peeking, split delimiters, sample boundaries, seek resets, failed range probes, HTTP retries, mirror switching and observed protocols.
 - `ExternalAudioUrlSyncTest`: identification of external tracks in merged Media3 groups.
+- `EditionMixTest`: timing rules, catalog sources, Media3 selection after reordering, per-edition Auto, restoration and badges.
+- `EditionControlsTest`: URL correction, live rejection, file and catalog actions, duplicate languages and quality selection.
+- `HlsSubtitleTranscodingTest`: extractor formats and real ExoPlayer caption reselection during the final cue, with and without an outer edition merge.
 - `YouTubePlaylistIntegrationTest` and `S3StorageIntegrationTest`: local tests plus optional live checks.
 - `ReleaseMetadata.kt`: shared version and package expectations.
 
@@ -147,3 +150,11 @@ Open **Stats** in the player or **Tracks → Stats for Nerds** during playback:
 ### 14. YouTube Shows a Title but Won't Start
 - A title, duration or successful playlist import confirms metadata only. **Retry** recreates the embedded player. For an embedding refusal (101/150) or timeout, use **Open in YouTube**. On TVs without a suitable handler, use the QR code or the displayed link. Access decisions remain with YouTube.
 
+### 15. Mixing two movie editions
+
+- **Can't attach B:** Start A first. Use a direct movie link, a file with read permission or an individual movie from a loaded playlist. Both movies need a known duration and seekable, single-period VOD. If B fails or takes longer than 25 seconds to prepare, check that it plays independently and choose a matching copy.
+- **Which English or 720p track is playing?** Each row starts with **A** or **B**. The first part of the badge indicates audio, the second video. For example, **A:EN · B:720p** is A's English with B's picture. Auto follows the ladder of the chosen edition only. Hardware support can limit the choices.
+- **Audio out of sync:** Use **Sync** for a constant delay. A changing offset suggests a different edit or speed. The duration check cannot detect all such differences. If the connection struggles to load both copies, try a lower quality or a local file.
+- **B disappeared:** Use **Resume** for the existing session. Starting another movie or reopening history after an app restart uses A alone. To use B's subtitles as the main subtitles, start with that copy as A.
+
+For a device regression, use two matching 24 fps movies with visible counters, distinct picture labels, and different test tones for each language. Pair each picture with every tone. Check the full picture after switching resolutions, including smaller sizes, and measure the recorded output frequency. Compare timestamped audio pulses against a direct control before and after rewinding. Confirm Off → On during a long caption and playback past a short final cue. On TV switch to D-pad mode **before** opening the catalog, then check that a filtered item and both player sheet footer buttons remain visible while moving focus.

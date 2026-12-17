@@ -102,6 +102,7 @@ import com.example.player.SyncTimeUnit
 import com.example.player.VideoDecoderMode
 import com.example.ui.components.formatDuration
 import com.example.ui.components.tvFocusHighlight
+import com.example.ui.components.tvSheetScrollBoundary
 import com.example.ui.theme.CinemaAmber
 import com.example.ui.theme.JetBrainsMonoFamily
 import com.example.ui.theme.ObsidianOutline
@@ -208,6 +209,7 @@ fun TracksSheet(
     ) {
         Column(
             modifier = Modifier
+                .tvSheetScrollBoundary()
                 .fillMaxWidth()
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp)
@@ -928,20 +930,23 @@ fun TracksSheet(
                     )
                 }
 
-                TrackSelectionRow(
-                    label = "Auto (Adaptive)",
-                    detail = "Automatically selects optimal bitrate for HLS / DASH",
-                    isSelected = videoTracks.none { it.isSelected } || videoTracks.count { it.isSelected } > 1,
-                    leadingAutoIcon = true,
-                    onClick = { onSelectVideoTrack(null) },
-                    testTag = "video_track_auto"
-                )
+                if (videoTracks.none { it.edition != null }) {
+                    TrackSelectionRow(
+                        label = "Auto (Adaptive)",
+                        detail = "Automatically selects optimal bitrate for HLS / DASH",
+                        isSelected = videoTracks.count { it.isSelected } != 1,
+                        leadingAutoIcon = true,
+                        onClick = { onSelectVideoTrack(null) },
+                        testTag = "video_track_auto"
+                    )
+                }
 
                 videoTracks.forEachIndexed { idx, track ->
                     TrackSelectionRow(
                         label = track.label,
                         detail = track.detail,
                         isSelected = track.isSelected && videoTracks.count { it.isSelected } == 1,
+                        leadingAutoIcon = track.isAuto,
                         onClick = { onSelectVideoTrack(track) },
                         testTag = "video_track_$idx"
                     )
@@ -2213,4 +2218,3 @@ internal fun SyncOffsetNumericInputRow(
         }
     }
 }
-

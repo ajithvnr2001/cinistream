@@ -280,6 +280,16 @@ data class JsonPlaylistItem(
     }
 }
 
+enum class Edition { A, B }
+
+/** A second playable movie, kept in memory for this playback session only. */
+data class EditionSource(
+    val title: String,
+    val uri: String,
+    val format: StreamFormat,
+    val headers: Map<String, String> = emptyMap()
+)
+
 data class TrackOption(
     val id: String,
     val groupIndex: Int,
@@ -289,7 +299,9 @@ data class TrackOption(
     val language: String?,
     val isSelected: Boolean,
     val isExternal: Boolean = false,
-    val externalAudioId: String? = null
+    val externalAudioId: String? = null,
+    val edition: Edition? = null,
+    val isAuto: Boolean = false
 )
 
 enum class SubtitleTextSize(val label: String, val sp: Float) {

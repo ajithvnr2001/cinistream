@@ -51,6 +51,7 @@ import com.example.ui.home.HomeScreen
 import com.example.ui.player.CollectionDetailSheet
 import com.example.ui.player.DownloadQualitySheet
 import com.example.ui.player.DownloadsSheet
+import com.example.ui.player.EditionActions
 import com.example.ui.player.JsonPlaylistSheet
 import com.example.ui.player.LocalNetworkSheet
 import com.example.ui.player.M3uPlaylistSheet
@@ -345,6 +346,15 @@ private fun CineStreamApp(
         }
     }
 
+    val editionDocumentLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) {
+        viewModel.finishEditionDocument(it)
+    }
+    // Many Android TVs expose only a stub for OPEN_DOCUMENT. GET_CONTENT can use
+    // their video picker and the temporary read grant is sufficient for this session.
+    val editionVideoLauncher = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) {
+        viewModel.finishEditionDocument(it)
+    }
+
     val vpnConsentLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
     ) { result ->
@@ -619,6 +629,19 @@ private fun CineStreamApp(
                 onResetSubtitlePlacementAndOpacity = viewModel::resetSubtitlePlacementAndOpacity,
                 onSelectVideoTrack = viewModel::selectVideoTrack,
                 onSelectAudioTrack = viewModel::selectAudioTrack,
+                editionActions = EditionActions(
+                    attach = viewModel::attachEditionB,
+                    remove = viewModel::removeEditionB,
+                    pickFile = {
+                        viewModel.beginEditionDocument()
+                        try {
+                            if (isTvDevice) editionVideoLauncher.launch("video/*")
+                            else editionDocumentLauncher.launch(arrayOf("video/*", "application/octet-stream"))
+                        } catch (_: android.content.ActivityNotFoundException) {
+                            viewModel.finishEditionDocument(null, pickerUnavailable = true)
+                        }
+                    }
+                ),
                 isLoadingExternalAudio = uiState.isLoadingExternalAudio,
                 externalAudioError = uiState.externalAudioError,
                 onLoadExternalAudioUrl = viewModel::loadExternalAudioUrlIntoPlayer,

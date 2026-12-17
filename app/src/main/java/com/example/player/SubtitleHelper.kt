@@ -12,6 +12,7 @@ import androidx.media3.common.MimeTypes
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DataSource
 import androidx.media3.exoplayer.source.MediaSource
+import androidx.media3.exoplayer.source.MergingMediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.exoplayer.source.SingleSampleMediaSource
 import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
@@ -317,8 +318,32 @@ class SubtitleHelper(
     }
 }
 
+/** Keep external tracks outside the embedded timestamp shifter and preserve the movie's duration. */
+@OptIn(UnstableApi::class)
+internal fun mergePlaybackSidecars(
+    primary: MediaSource,
+    audio: List<MediaSource>,
+    subtitles: List<MediaItem.SubtitleConfiguration>,
+    dataSourceFactory: DataSource.Factory,
+    loadErrorHandlingPolicy: LoadErrorHandlingPolicy
+): MediaSource {
+    if (audio.isEmpty() && subtitles.isEmpty()) return primary
+    // Media3 1.11.1's lazy MediaItem subtitles can infer duration from the last cue's START.
+    // Give SubtitleExtractor its format so a reselection inside that cue can seek to it again.
+    val sources = buildList {
+        add(primary)
+        addAll(audio)
+        for (config in subtitles) {
+            add(SubtitleMediaSourceBuilder.buildMediaSource(config, dataSourceFactory, loadErrorHandlingPolicy))
+        }
+    }
+    return MergingMediaSource(
+        /* adjustPeriodTimeOffsets = */ true, /* clipDurations = */ false, *sources.toTypedArray()
+    )
+}
+
 /**
- * Builds Media3 1.11.1 compliant subtitle [MediaSource] instances for [MergingMediaSource] (HLS/DASH).
+ * Builds Media3 1.11.1 compliant subtitle [MediaSource] instances for [MergingMediaSource].
  *
  * Media3 1.11.1 disables legacy decoding in `TextRenderer` by default (`application/x-media3-cues`
  * required). Using [ProgressiveMediaSource] + [SubtitleExtractor] transcodes `.srt`, `.vtt`, `.ass`,
@@ -396,4 +421,3 @@ object SubtitleMediaSourceBuilder {
         }
     }
 }
-

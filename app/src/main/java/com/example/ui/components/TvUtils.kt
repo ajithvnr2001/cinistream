@@ -11,11 +11,15 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusEventModifierNode
 import androidx.compose.ui.focus.FocusState
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.drawOutline
 import androidx.compose.ui.graphics.drawscope.ContentDrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.layout.Measurable
 import androidx.compose.ui.layout.MeasureResult
 import androidx.compose.ui.layout.MeasureScope
@@ -44,6 +48,18 @@ fun rememberIsAndroidTv(): Boolean {
     val context = LocalContext.current
     return remember(context) { isAndroidTv(context) }
 }
+
+// On TV a focus scroll can run past the start of a list. Material 3 interprets
+// the remainder as a sheet drag, but D-pad navigation has no finger-up to settle it.
+// Install inside the sheet and outside its scrollables so the lists move first.
+private object TvSheetScrollBoundary : NestedScrollConnection {
+    override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset =
+        if (source == NestedScrollSource.UserInput) Offset(0f, available.y) else Offset.Zero
+}
+
+@Composable
+internal fun Modifier.tvSheetScrollBoundary(): Modifier =
+    if (rememberIsAndroidTv()) nestedScroll(TvSheetScrollBoundary) else this
 
 /**
  * Informational check for whether the device exposes a system document or content picker.

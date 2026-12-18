@@ -4,6 +4,15 @@
 
 The R8 builds cover `arm64-v8a`, `armeabi-v7a` and `x86_64`. The **Preview** app installs alongside v1.53 with its own data. An in-place update requires the original signing certificate. See [build and release instructions](docs/RELEASE.md). The root APKs are historical builds.
 
+## Download for Android phones and Android TV
+
+| Signed APK (Android 7+) | What's included | Release files |
+| --- | --- | --- |
+| **[Download 1.55 Preview](https://github.com/ajithvnr2001/cinistream/releases/download/v1.55/cinistream-v55-preview.apk)** | All 1.54 fixes, plus independent picture and sound from two editions of a movie. | [1.55 notes, checksums and QA](https://github.com/ajithvnr2001/cinistream/releases/tag/v1.55) |
+| **[Download 1.54 Preview](https://github.com/ajithvnr2001/cinistream/releases/download/v1.54/cinistream-v54-preview.apk)** | Playback, decoder, TV and stream recovery fixes. | [1.54 notes, checksums and QA](https://github.com/ajithvnr2001/cinistream/releases/tag/v1.54) |
+
+Most people should install **1.55** directly. It can also update the signed 1.54 Preview while keeping your history. The `-unsigned.apk` files require signing. [Installation, verification, source and publishing guide](docs/PREVIEW_RELEASES.md).
+
 ---
 
 ## Key Features
@@ -70,6 +79,7 @@ Use seekable, on-demand copies of the **same cut**. Different edits can drift ev
 
 | Document | Description |
 | :--- | :--- |
+| [**Preview downloads and publishing**](docs/PREVIEW_RELEASES.md) | Download either APK, install on a phone or TV, test playback, get the source and publish both releases. |
 | [**Builds and releases**](docs/RELEASE.md) | Preview and original-package APKs, verification, signing, CI and device checks. |
 | [**Architecture & Codebase Guide**](docs/ARCHITECTURE.md) | MVVM architecture, playback and recovery, modular UI hosts, Room and Keystore persistence. |
 | [**Decoder, Transport & Playback Engine**](docs/DECODER_AND_PLAYBACK_ENGINE.md) | Media3 `1.11.1`, Play Services Cronet HTTP/3 + `QuicThroughputWatchdog`, v1.51 `VideoFreezeWatchdog` & surface-safe 3-tier recovery, HDR10/Dolby Vision SDR tone mapping (`HdrToneMappingEngine` / `HdrToneMapGlEffect`) & TV multi-codec/ABR stabilization, v1.49–v1.50 `AutoSyncEngine` / `MkvSyncInspector` / `SpeechVadAudioProcessor`, v1.46 `SubtitlePlacementEngine`, v1.45 `VideoResizeEngine`, v1.40 `ParallelPrefetchEngine`, `NordLynxEngine` WireGuard + DoH, NextLib FFmpeg 10-bit, `FrameDropAnalyzer`, `AudioSyncMediaSource`, `ExternalAudioMediaSource`, Night Mode DSP, HLS subtitle transcoding, and 8×/4×→1× resumable offline downloads. |

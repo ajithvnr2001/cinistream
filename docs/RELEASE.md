@@ -1,5 +1,7 @@
 # Building and releasing CineStream
 
+For ready-to-install APKs, version-specific checksums and the GitHub release process, see [Preview downloads and publishing](PREVIEW_RELEASES.md).
+
 Use JDK 21, the checked-in Gradle wrapper, Android SDK platform 36.1, build tools 36.0.0 and Python 3. Run from the project root. No account or service key is needed for the normal build. Use a clean workspace with the example defaults for redistributable builds.
 
 Release notes: [1.55 — Mix editions](RELEASE-v1.55.md) · [1.54 — Playback and reliability](RELEASE-v1.54.md).

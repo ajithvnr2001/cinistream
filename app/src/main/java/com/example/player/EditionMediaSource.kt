@@ -1,6 +1,7 @@
 package com.example.player
 
 import android.content.Context
+import android.net.Uri
 import androidx.annotation.OptIn
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
@@ -12,12 +13,17 @@ import androidx.media3.datasource.TransferListener
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.source.ClippingMediaSource
+import androidx.media3.exoplayer.source.CompositeSequenceableLoader
+import androidx.media3.exoplayer.source.CompositeSequenceableLoaderFactory
+import androidx.media3.exoplayer.source.DefaultCompositeSequenceableLoaderFactory
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.FilteringMediaSource
 import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.MergingMediaSource
+import androidx.media3.exoplayer.source.SequenceableLoader
 import androidx.media3.exoplayer.source.WrappingMediaSource
 import com.example.model.EditionSource
+import com.example.model.ExternalSubtitle
 import com.example.model.StreamFormat
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
@@ -66,16 +72,43 @@ private class CheckedEditionSource(
     }
 }
 
+/**
+ * Media3 normally reports just A/V buffer progress. At A's clip point that makes
+ * ClippingMediaPeriod convert a new subtitle stream's first NOTHING_READ into a permanent
+ * end-of-stream, even while WebVTT or a sidecar is loading. For composites inside B only,
+ * count every enabled loader towards clip completion. Keep Media3's scheduling and A's clock.
+ */
+@OptIn(UnstableApi::class)
+private object ClippedEditionLoaders : CompositeSequenceableLoaderFactory by DefaultCompositeSequenceableLoaderFactory() {
+    override fun create(loaders: List<SequenceableLoader>, loaderTrackTypes: List<List<Int>>): SequenceableLoader {
+        val active = loaders.toList()
+        return object : SequenceableLoader by CompositeSequenceableLoader(active, loaderTrackTypes) {
+            override fun getBufferedPositionUs(): Long {
+                var earliest = C.TIME_END_OF_SOURCE
+                for (loader in active) {
+                    val position = loader.bufferedPositionUs
+                    if (position != C.TIME_END_OF_SOURCE && (earliest == C.TIME_END_OF_SOURCE || position < earliest)) {
+                        earliest = position
+                    }
+                }
+                return earliest
+            }
+        }
+    }
+}
+
 /** B has its own request properties and extractors. Do not reuse A's headers, cache or manifest queue. */
 @OptIn(UnstableApi::class)
 internal fun mergeMovieEditions(
     context: Context,
     primary: MediaSource,
     secondary: EditionSource,
+    subtitleB: ExternalSubtitle?,
     durationA: Long,
     client: OkHttpClient,
     bandwidthMeter: TransferListener,
     audioDelayUs: () -> Long,
+    subtitleDelayUs: () -> Long,
     onFirstTrackPts: (Int, Long) -> Unit,
     onDurationB: (Long) -> Unit,
     onInvalid: (String) -> Unit
@@ -89,18 +122,34 @@ internal fun mergeMovieEditions(
     val item = MediaItem.Builder().setUri(secondary.uri).setMimeType(mime).build()
     val policy = FastStreamingLoadErrorHandlingPolicy()
     val movie = if (mime == MimeTypes.APPLICATION_M3U8) {
-        HlsMediaSource.Factory(data)
-            .setExtractorFactory(StreamHlsExtractors())
+        val hls = HlsMediaSource.Factory(data)
+            .setExtractorFactory(StreamHlsExtractors().experimentalParseSubtitlesDuringExtraction(true))
+            .setCompositeSequenceableLoaderFactory(ClippedEditionLoaders)
             .setLoadErrorHandlingPolicy(policy)
             .setAllowChunklessPreparation(true)
             .createMediaSource(item)
+        EditionHlsMediaSource(hls)
     } else {
         DefaultMediaSourceFactory(data, StreamExtractorsFactory())
             .setLoadErrorHandlingPolicy(policy)
             .createMediaSource(item)
     }
-    val tracks = FilteringMediaSource(movie, setOf(C.TRACK_TYPE_VIDEO, C.TRACK_TYPE_AUDIO))
-    val synced = AudioSyncMediaSource(tracks, audioDelayUs, onFirstTrackPts = onFirstTrackPts)
+    val tracks = FilteringMediaSource(movie, setOf(C.TRACK_TYPE_VIDEO, C.TRACK_TYPE_AUDIO, C.TRACK_TYPE_TEXT))
+    // A playlist subtitle is part of B, not an import on A. Keep it inside B's time limit
+    // and shift the decoded cues exactly once. Do not send movie headers to another origin.
+    val withText = if (subtitleB == null) tracks else {
+        val movieUrl = secondary.uri.toHttpUrlOrNull()
+        val subUrl = subtitleB.uri.toHttpUrlOrNull()
+        val sameOrigin = movieUrl != null && subUrl != null && movieUrl.scheme == subUrl.scheme &&
+            movieUrl.host == subUrl.host && movieUrl.port == subUrl.port
+        val captionData = if (sameOrigin) http else OkHttpDataSource.Factory(client)
+            .setUserAgent(CinePlayerManager.DEFAULT_USER_AGENT)
+        mergePlaybackSidecars(
+            tracks, emptyList(), listOf(subtitleB.configuration(Uri.parse(subtitleB.uri), default = false)),
+            captionData, policy, ClippedEditionLoaders
+        )
+    }
+    val synced = AudioSyncMediaSource(withText, audioDelayUs, subtitleDelayUs, onFirstTrackPts)
     return mergeEditionTimelines(primary, synced, durationA, onDurationB, onInvalid)
 }
 

@@ -30,8 +30,10 @@ For **Mix editions**, list each edition as an ordinary movie with its own URL. G
 
 ```json
 [
-  {"title": "Ocean — HD English", "url": "https://a.example/ocean/master.m3u8"},
-  {"title": "Ocean — UHD multilingual", "url": "https://b.example/ocean/master.m3u8"}
+  {"title": "Ocean — HD English", "url": "https://a.example/ocean/master.m3u8",
+   "subtitleUrl": "https://a.example/ocean/english.srt", "subtitleLabel": "English"},
+  {"title": "Ocean — UHD multilingual", "url": "https://b.example/ocean/master.m3u8",
+   "subtitleUrl": "https://b.example/ocean/tamil.vtt", "subtitleLabel": "Tamil"}
 ]
 ```
 
@@ -39,7 +41,9 @@ Play **Ocean — HD English**, open the audio and resolution sheet, choose **Mix
 
 From 1.56 the two sources can have different lengths. Each must be seekable, on demand, single-period and have a known duration. A sets the movie's end. If B ends first, A continues; rewind before that point to restore the mix. Choose copies with matching scene timing for good sync. Different intros, deletions and speed changes can shift the dialogue.
 
-The player reads B's video qualities and audio tracks from B's media, using its own per-item headers. A remains the source for captions, separately attached audio, history and downloads. B is a temporary playback choice. If you only want an extra audio URL without a second video selector, use the external audio fields below.
+In 1.57, choose **Subtitles** next to **Remove B**. Each movie contributes its supported embedded tracks, HLS subtitle renditions and optional JSON `subtitleUrl`/`subtitleLabel` (including collection movies). You can choose B's subtitle even while both picture and audio come from A. Use HTTP(S) links, preferably with the correct file extension. B uses its own per-item headers for playback and for a same-origin playlist subtitle. A missing B subtitle file can be dropped on retry. Choosing **Off** hides the main captions.
+
+Separately imported subtitles and audio, history and downloads belong to A. B is a temporary playback choice. If you only want an extra audio URL without a second video selector, use the external audio fields below.
 
 ## 2. Movie Collections / Franchises (`CollectionDetailSheet` — v1.36+)
 

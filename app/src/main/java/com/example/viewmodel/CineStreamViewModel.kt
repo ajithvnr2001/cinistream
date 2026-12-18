@@ -99,6 +99,7 @@ import com.example.remote.LocalWebRemoteServer
 import com.example.remote.RemotePushAction
 import com.example.remote.RemotePushCommand
 import kotlinx.coroutines.Dispatchers
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -3064,6 +3065,7 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
         currentSession: ActiveMediaSession,
         newSub: ExternalSubtitle
     ) {
+        if (_uiState.value.activeSession !== currentSession) return
         val resumePos = playerManager.player.currentPosition.coerceAtLeast(0L)
 
         val updatedList = currentSession.externalSubtitles
@@ -3083,6 +3085,8 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
             sub to subtitleHelper.resolvePlayableSubtitleUri(sub, 0L)
         }
 
+        if (_uiState.value.activeSession !== updatedSession) return
+        playerManager.setEmbeddedSubtitleDelayMs(0L, realignPlayback = false)
         playerManager.loadMedia(
             mediaUri = updatedSession.sourceUri,
             format = updatedSession.format,
@@ -3102,7 +3106,15 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun attachEditionB(source: EditionSource) {
-        if (_uiState.value.activeSession?.isYouTube == false) playerManager.attachEditionB(source)
+        val session = _uiState.value.activeSession?.takeUnless { it.isYouTube } ?: return
+        val url = source.subtitleUrl?.trim()?.takeIf { it.toHttpUrlOrNull() != null }
+        if (url == null) return playerManager.attachEditionB(source)
+        viewModelScope.launch {
+            val track = subtitleHelper.buildFromRemoteUrl(url)
+            if (_uiState.value.activeSession !== session || !playerManager.hasLoadedMedia()) return@launch
+            val label = source.subtitleLabel?.takeIf { it.isNotBlank() } ?: track.label
+            playerManager.attachEditionB(source, track.copy(label = label))
+        }
     }
 
     fun removeEditionB() = playerManager.removeEditionB()
@@ -3253,6 +3265,7 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
 
     private fun applySubtitleOffset(session: ActiveMediaSession, newOffsetMs: Long) {
         viewModelScope.launch {
+            if (_uiState.value.activeSession !== session) return@launch
             val updatedSession = session.copy(subtitleOffsetMs = newOffsetMs)
             _uiState.update { it.copy(activeSession = updatedSession) }
 
@@ -3260,18 +3273,18 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
                 // Embedded subtitle (MKV VobSub/PGS/SRT/ASS, MP4, HLS): shift directly in SampleStream with zero reload!
                 playerManager.setEmbeddedSubtitleDelayMs(newOffsetMs, realignPlayback = true)
             } else {
-                val resumePos = playerManager.player.currentPosition.coerceAtLeast(0L)
-                val wasPlaying = playerManager.player.playWhenReady
-                playerManager.setEmbeddedSubtitleDelayMs(newOffsetMs, realignPlayback = false)
                 val resolvedPairs = updatedSession.externalSubtitles.map { sub ->
                     sub to subtitleHelper.resolvePlayableSubtitleUri(sub, newOffsetMs)
                 }
+                // A remote file can finish after another adjustment, a seek or a new film.
+                if (_uiState.value.activeSession !== updatedSession) return@launch
+                playerManager.setEmbeddedSubtitleDelayMs(newOffsetMs, realignPlayback = false)
                 playerManager.loadMedia(
                     mediaUri = updatedSession.sourceUri,
                     format = updatedSession.format,
                     externalSubtitles = resolvedPairs,
-                    startPositionMs = resumePos,
-                    autoPlay = wasPlaying,
+                    startPositionMs = playerManager.player.currentPosition.coerceAtLeast(0L),
+                    autoPlay = playerManager.player.playWhenReady,
                     autoSelectSubtitleId = updatedSession.externalSubtitles.lastOrNull()?.id,
                     mirrors = updatedSession.mirrors,
                     headers = updatedSession.headers,

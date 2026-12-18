@@ -77,19 +77,25 @@ internal fun editionCatalog(
     m3uEntries: List<M3uEntry>
 ): List<EditionCandidate> {
     val choices = linkedMapOf<String, EditionCandidate>()
-    fun add(title: String, uri: String, format: StreamFormat, headers: Map<String, String>, group: String) {
+    fun add(
+        title: String, uri: String, format: StreamFormat, headers: Map<String, String>, group: String,
+        subtitleUrl: String? = null, subtitleLabel: String? = null
+    ) {
         if (uri == primaryUri || uri in choices || format.isYouTubeFormat || format == StreamFormat.M3U) return
         if (!uri.startsWith("https://", true) && !uri.startsWith("http://", true)) return
         val detected = if (format == StreamFormat.AUTO) MediaFormatDetector.detectFormat(uri) else format
         if (!detected.isYouTubeFormat && detected != StreamFormat.M3U) {
-            choices[uri] = EditionCandidate(EditionSource(title, uri, detected, headers), group)
+            choices[uri] = EditionCandidate(EditionSource(title, uri, detected, headers, subtitleUrl, subtitleLabel), group)
         }
     }
     fun collect(item: JsonPlaylistItem, label: String) {
         when (item.contentType) {
-            MediaContentType.MOVIE -> if (!item.isYouTube) add(item.title, item.url, item.format, item.headers, label)
+            MediaContentType.MOVIE -> if (!item.isYouTube) add(
+                item.title, item.url, item.format, item.headers, label, item.subtitleUrl, item.subtitleLabel
+            )
             MediaContentType.COLLECTION -> item.collectionMovies.forEach { movie ->
-                add(movie.title, movie.url, movie.format, movie.headers, "$label · ${item.title}")
+                add(movie.title, movie.url, movie.format, movie.headers, "$label · ${item.title}",
+                    movie.subtitleUrl, movie.subtitleLabel)
             }
             MediaContentType.SERIES -> Unit
         }
@@ -188,7 +194,7 @@ internal fun EditionPickerContent(
         }
         item {
             Text(
-                "Different lengths are OK. A sets the timeline and continues if B ends first. Different edits may go out of sync.",
+                "Pick picture, audio and subtitles separately. Different lengths are OK. A continues when B ends. Different edits may drift.",
                 style = MaterialTheme.typography.bodyMedium
             )
         }

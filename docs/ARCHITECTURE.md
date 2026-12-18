@@ -1,4 +1,4 @@
-# CineStream Architecture & Codebase Guide (v1.56)
+# CineStream Architecture & Codebase Guide (v1.57)
 
 CineStream uses a single Compose activity. The view model owns navigation, playlist state and the playback session. `CinePlayerManager` coordinates Media3, decoders and networking. The YouTube host uses the official iframe player instead of Media3. See [release instructions](RELEASE.md) for packages, signing and runtime checks.
 
@@ -101,7 +101,8 @@ User Taps Play (or JSON Playlist Item / Collection Movie / Series Episode with E
         │   │     └── Phones / Tablets: 128 MB SimpleCache w/ 128 KB CacheDataSink             │
         │   ├─► HlsMediaSource.Factory / DefaultMediaSourceFactory                             │
         │   │     ├── Non-IDR keyframes; slice detection only for undelimited AVC              │
-        │   │     └── FastStreamingLoadErrorHandlingPolicy (bounded status retries, mirrors)    │
+        │   │     ├── FastStreamingLoadErrorHandlingPolicy (bounded status retries, mirrors)    │
+        │   │     └── EditionHlsMediaSource for mixed HLS (before any sidecar merge)             │
         │   └─► AudioSyncMediaSource (AudioSyncMediaPeriod + AudioOffsetSampleStream)          │
         │         └── Shifts embedded C.TRACK_TYPE_AUDIO (±60m) & C.TRACK_TYPE_TEXT PTS        │
         │             natively at the SampleStream boundary + records first-track PTS skew     │
@@ -121,7 +122,8 @@ User Taps Play (or JSON Playlist Item / Collection Movie / Series Episode with E
         ▼                                                                                      │
   A = mergePlaybackSidecars(adjust offsets, keep A's full timeline) ◄─────────────────────────┘
         │
-        ├── Optional B: independent DataSource + extractors → audio/video tracks → audio delay
+        ├── Optional B: independent DataSource + extractors → EditionHlsMediaSource if HLS
+        │   → video/audio/text + optional playlist subtitle → audio/text delay → clip to A
         │   mergeMovieEditions(A, B): adjustPeriodTimeOffsets = true, clipDurations = false
         ▼
   Media3 ExoPlayer (1.11.1)
@@ -132,7 +134,8 @@ User Taps Play (or JSON Playlist Item / Collection Movie / Series Episode with E
         │     deadlock -> 140 ms surface-safe Tier 1/2/3 recovery w/ TextureView & NEXT_SYNC)
         ├── AutoSyncEngine + MkvSyncInspector + SpeechVadAudioProcessor (optional, ON/OFF toggle)
         ├── FrameDropAnalyzer + seamless display refresh-rate matching
-        └── NextRenderersFactory (EXTENSION_RENDERER_MODE_ON, Selective Async/Sync Queueing)
+        └── CineRenderersFactory extends NextRenderersFactory (EXTENSION_RENDERER_MODE_ON)
+              ├── Captions: Media3 TextRenderer with final-period cutoff
               ├── Video: MediaCodec (HW, .low_latency blocked) ──fallback──► NextLib FFmpeg
               └── Audio: MediaCodec / HDMI Passthrough / NextLib FFmpeg
                     └── DefaultAudioSink [SpeechVadAudioProcessor (read-only)] -> AudioVolumeBooster
@@ -144,9 +147,9 @@ User Taps Play (or JSON Playlist Item / Collection Movie / Series Episode with E
 
 `PlayerSheetsHost` opens `EditionPicker` from the audio and resolution sheet. The picker lists movies from the loaded catalogs, accepts a direct URL, or launches the system picker through `MainActivity`. The view model remembers the initiating session and its play/pause state while the file picker is open. TV uses `GetContent` for devices without a working `OpenDocument` picker.
 
-`CinePlayerManager` holds B in memory and exposes its title, loading state, error and any earlier end to the UI. It prepares the combined source at the current position, with A as the first child. A keeps the timeline, history and captions. `EditionSession` remembers the mix and the most recent choices on A for each track type. Beyond a shorter B it selects A, retaining the mix for a rewind. **Remove B** detaches the second source. Same-session Resume and sidecar changes keep the mix. Loading another session clears it. Generation checks discard late duration, boundary and failure callbacks from superseded loads.
+`CinePlayerManager` holds B in memory and exposes its title, loading state, error and any earlier end to the UI. It prepares the combined source at the current position, with A as the first child. A keeps the timeline and history. `EditionSession` stores separate picture, audio and text choices, plus the latest choices on A. Beyond a shorter B it selects A, retaining the mix for a rewind. **Remove B** detaches the second source. Same-session Resume and sidecar changes keep the mix. Loading another session clears it. Generation checks discard late duration, boundary and failure callbacks from superseded loads.
 
-The two merges serve different purposes: optional A sidecars live inside A, while the outer merge distinguishes A from B. Both use `adjustPeriodTimeOffsets = true` and `clipDurations = false`. Only B has a clip ending at A's duration. See [playback details](DECODER_AND_PLAYBACK_ENGINE.md#mix-editions) for validation and track selection.
+Each movie may contain an inner merge: A with its manual imports and playlist sidecars, B with its own optional playlist subtitle. The outer merge distinguishes A from B. All use `adjustPeriodTimeOffsets = true` and `clipDurations = false`. Only B has a clip ending at A's duration. Text identity includes the edition; an imported subtitle keeps its own ID even when audio imports change the inner indices. Both track sheets use the same selection and expose Off. The independent secondary overlay is separate from Media3's selected text renderer. See [playback details](DECODER_AND_PLAYBACK_ENGINE.md#mix-editions) for validation and track selection.
 
 ## 3. Complete Package & Module Inventory
 
@@ -167,8 +170,9 @@ The two merges serve different purposes: optional A sidecars live inside A, whil
 ### Playback, Network, VPN & Ecosystem Engines (`com.example.player`)
 | File | Responsibility |
 | :--- | :--- |
-| `EditionMediaSource.kt` | Validates the second movie, builds its independent data source, limits B to video and audio and merges it with A. |
-| `EditionTrackSelector.kt` | Resolves stable track identities, scopes Auto to one edition and preserves A's choices across attachment and removal. |
+| `EditionMediaSource.kt` | Validates B, builds its independent video, audio and subtitle sources, limits B to A's duration and merges it with A. `ClippedEditionLoaders` counts pending HLS captions and playlist files when determining whether B has reached that limit. |
+| `EditionHlsMediaSource.kt` | Resets a mixed movie's HLS streams when a retained rendition takes over timestamp adjustment, including when only its subtitles remain selected. |
+| `EditionTrackSelector.kt` | Resolves stable picture, audio and subtitle identities, preserves Off, scopes Auto to one edition and restores A's choices when B ends or is removed. |
 | `CinePlayerManager.kt` | Media3 `ExoPlayer` (`1.11.1`) wrapper owning `NextRenderersFactory` (`EXTENSION_RENDERER_MODE_ON`), `AudioSyncMediaSource`, `ExternalAudioMediaSource`, `AdaptiveHttpDataSourceFactory`, `ParallelPrefetchDataSource`, `MediaEdgeCache`, `AudioVolumeBooster`, `FrameDropAnalyzer`, `VideoFreezeWatchdog`, `HdrToneMappingEngine` + `HdrToneMapGlEffect`, `AutoSyncEngine`, `SpeechVadAudioProcessor`, `QuicThroughputWatchdog`, stabilized TV ABR (`25 s` quality-increase hold, `0.65f` bandwidth fraction, HD panel cap), multi-tier HW↔FFmpeg recovery, `TextureView` HWC deadlock fallback, Multi-CDN failover, and `AnalyticsListener` telemetry. |
 | `HdrToneMappingEngine.kt` | Inspects display HDR capabilities (`HDR10`, `HLG`, `Dolby Vision`) and incoming video color info (`BT.2020`, `ST2084` PQ, `HLG`, Dolby Vision) to decide when to engage native HDR passthrough vs SDR tone mapping so non-HDR TVs and phones render natural colors without washed-out highlights or green/purple Dolby Vision tint. |
 | `HdrToneMapGlEffect.kt` | OpenGL ES 3.0 Media3 `GlEffect` / `BaseGlShaderProgram` performing real-time PQ/HLG EOTF linearization, BT.2020 → BT.709 gamut conversion, and Reinhard/ACES-style luminance tone mapping directly on the GPU frame pipeline when SDR tone mapping is active. |

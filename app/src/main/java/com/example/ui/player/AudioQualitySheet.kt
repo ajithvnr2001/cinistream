@@ -182,7 +182,8 @@ internal fun AudioQualitySheetContent(
     onOpenMoreSettings: () -> Unit,
     onDismiss: () -> Unit
 ) {
-    val hasActiveSubtitles = (!subtitlesDisabled && subtitleTracks.any { it.isSelected }) || hasSecondarySubtitle
+    val activeSubtitle = subtitleTracks.firstOrNull { !subtitlesDisabled && it.isSelected }
+    val hasActiveSubtitles = activeSubtitle != null || hasSecondarySubtitle
     val summary = remember(
         audioTracks,
         videoTracks,
@@ -190,7 +191,8 @@ internal fun AudioQualitySheetContent(
         isExternalAudioActive,
         audioDelayMs,
         nightModeAudioEnabled,
-        hasActiveSubtitles
+        hasActiveSubtitles,
+        activeSubtitle?.edition
     ) {
         AudioQualityBadgeFormatter.format(
             audioTracks = audioTracks,
@@ -199,7 +201,8 @@ internal fun AudioQualitySheetContent(
             isExternalAudioActive = isExternalAudioActive,
             audioDelayMs = audioDelayMs,
             nightModeAudioEnabled = nightModeAudioEnabled,
-            hasActiveSubtitles = hasActiveSubtitles
+            hasActiveSubtitles = hasActiveSubtitles,
+            subtitleEdition = activeSubtitle?.edition
         )
     }
     val resolutionHeadline = remember(videoHeight, videoTracks) {
@@ -438,7 +441,22 @@ internal fun AudioQualitySheetContent(
                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                     modifier = Modifier.tvFocusHighlight(RoundedCornerShape(12.dp)).testTag("mix_editions")
                 ) {
-                    Text(if (editionMix.titleB == null) "Mix editions" else "Remove B", color = StreamCyan)
+                    Text(if (editionMix.titleB == null) "Mix editions" else "Remove B", color = StreamCyan, maxLines = 1)
+                }
+            }
+            // Several dubs can push every caption row below the fold. Keep a direct
+            // route to the same A/B tracks and Off visible on both touch and D-pad.
+            if (editionMix.titleB != null) {
+                OutlinedButton(
+                    onClick = onOpenSubtitleSettings,
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, SubtitleEmerald),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                    modifier = Modifier.tvFocusHighlight(RoundedCornerShape(12.dp)).testTag("mix_subtitles")
+                ) {
+                    Icon(Icons.Rounded.Subtitles, contentDescription = null, tint = SubtitleEmerald, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text(stringResource(R.string.audio_quality_subtitles_section), color = SubtitleEmerald, maxLines = 1)
                 }
             }
             OutlinedButton(
@@ -459,7 +477,11 @@ internal fun AudioQualitySheetContent(
                 )
                 Spacer(Modifier.width(7.dp))
                 Text(
-                    text = if (onMixEditions == null) stringResource(R.string.audio_quality_more_settings) else "More settings",
+                    text = when {
+                        editionMix.titleB != null -> "More"
+                        onMixEditions != null -> "More settings"
+                        else -> stringResource(R.string.audio_quality_more_settings)
+                    },
                     style = MaterialTheme.typography.labelLarge,
                     color = MaterialTheme.colorScheme.onSurface
                 )
@@ -677,7 +699,7 @@ private fun SubtitlesSectionContent(
 
     AudioQualityPickerRow(
         title = stringResource(R.string.subtitle_off),
-        subtitle = "Hide captions",
+        subtitle = if (hasSecondarySubtitle) "Keep dual overlay" else "Hide captions",
         isSelected = isOffSelected,
         badgeText = null,
         accentColor = Color(0xFFD2D2DC),
@@ -709,7 +731,6 @@ private fun SubtitlesSectionContent(
             AudioQualityPickerRow(
                 title = track.label,
                 subtitle = buildString {
-                    if (track.isExternal) append("External · ")
                     if (track.detail.isNotBlank()) {
                         append(track.detail)
                     } else if (!track.language.isNullOrBlank()) {

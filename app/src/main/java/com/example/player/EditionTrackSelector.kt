@@ -11,6 +11,7 @@ import androidx.media3.exoplayer.trackselection.ExoTrackSelection
 import com.example.model.Edition
 import com.example.model.EditionSource
 import com.example.model.ExternalAudioTrack
+import com.example.model.ExternalSubtitle
 import com.example.model.TrackOption
 
 /** Only inspect the outer merge. A may itself contain external audio or subtitles. */
@@ -34,12 +35,14 @@ internal data class EditionTrack(
         @OptIn(UnstableApi::class)
         fun from(group: TrackGroup, index: Int, mixed: Boolean): EditionTrack {
             val format = group.getFormat(index)
-            // A may gain or lose an inner sidecar merge during a session. Its original
-            // embedded tracks are always child 0 and must still match after that change.
+            // A or B may gain or lose an inner sidecar merge during a session. Embedded
+            // tracks are child 0. A subtitle sidecar's child number also moves if audio is added.
             val edition = if (mixed) editionOf(group.id) else Edition.A
+            val sidecar = if (group.type == C.TRACK_TYPE_TEXT) ExternalSubtitle.extractId(format.id) else null
             fun childId(id: String): String {
+                if (sidecar != null) return "ext_sub_$sidecar"
                 val child = if (mixed) id.substringAfter(':') else id
-                return if (edition == Edition.A) child.removePrefix("0:") else child
+                return child.removePrefix("0:")
             }
             return EditionTrack(
                 edition,
@@ -50,7 +53,8 @@ internal data class EditionTrack(
     }
 }
 
-/** A null video means Auto *within* [videoEdition]. A null audio follows A's normal defaults. */
+/** A null video means Auto *within* [videoEdition]. A null audio follows A's normal defaults.
+ * Text is the actual selection at attachment, then an exact user choice. Null means Off. */
 internal data class EditionPicks(
     val videoEdition: Edition = Edition.A,
     val video: EditionTrack? = null,
@@ -62,7 +66,7 @@ internal data class EditionPicks(
     fun primaryOnly(previous: EditionPicks) = EditionPicks(
         video = if (videoEdition == Edition.A) video else previous.video,
         audio = if (audio?.edition == Edition.B) previous.audio else audio,
-        text = text,
+        text = if (text?.edition == Edition.B) previous.text else text,
         mixed = false
     )
 }
@@ -73,8 +77,9 @@ internal data class EditionSession(
     val secondary: EditionSource,
     val durationA: Long,
     val requested: EditionPicks,
-    val primary: EditionPicks = requested.copy(mixed = false),
-    val durationB: Long? = null
+    val primary: EditionPicks = requested.primaryOnly(EditionPicks()),
+    val durationB: Long? = null,
+    val subtitleB: ExternalSubtitle? = null
 ) {
     val tailStartMs: Long? get() = durationB?.takeIf { it > 0 && it < durationA }
 
@@ -85,6 +90,12 @@ internal data class EditionSession(
     } else requested
 
     fun select(picks: EditionPicks) = copy(requested = picks, primary = picks.primaryOnly(primary))
+
+    fun withoutSubtitleB(): EditionSession {
+        val text = requested.text
+        val restore = subtitleB != null && text?.edition == Edition.B && ExternalSubtitle.extractId(text.formatId) == subtitleB.id
+        return copy(subtitleB = null, requested = if (restore) requested.copy(text = primary.text) else requested)
+    }
 }
 
 /**
@@ -116,7 +127,8 @@ internal class EditionTrackSelector(context: Context, factory: ExoTrackSelection
         val supports = if (requested == null) rendererFormatSupports else {
             val scoped = Array(rendererFormatSupports.size) { rendererFormatSupports[it].clone() }
             fun select(type: Int, source: Edition, fixed: EditionTrack?) {
-                if (!requested.mixed && fixed == null) return
+                val exactText = type == C.TRACK_TYPE_TEXT
+                if (!requested.mixed && fixed == null && !exactText) return
                 val renderers = definitions.indices.filter { mappedTrackInfo.getRendererType(it) == type }
                 if (renderers.any { definitions[it] != null }) return
                 var playable = false
@@ -135,21 +147,37 @@ internal class EditionTrackSelector(context: Context, factory: ExoTrackSelection
                         }
                     }
                 }
+                // Missing captions and Off must stay off, including when another edition has
+                // a default/forced track matching the new audio. Mask scoring, not the UI list.
                 // A silent movie can borrow B's audio only while B still has samples.
-                if (!requested.mixed || (!playable && !requested.pastB)) return
+                if (!exactText && (!requested.mixed || (!playable && !requested.pastB))) return
                 for (r in renderers) {
                     val groups = mappedTrackInfo.getTrackGroups(r)
                     for (g in 0 until groups.length) {
-                        if (editionOf(groups[g].id) != source) scoped[r][g] = IntArray(groups[g].length)
+                        if (exactText || editionOf(groups[g].id) != source) scoped[r][g] = IntArray(groups[g].length)
                     }
                 }
             }
             select(C.TRACK_TYPE_AUDIO, requested.audio?.edition ?: Edition.A, requested.audio)
             select(C.TRACK_TYPE_VIDEO, requested.videoEdition, requested.video)
-            requested.text?.let { select(C.TRACK_TYPE_TEXT, Edition.A, it) }
+            select(C.TRACK_TYPE_TEXT, requested.text?.edition ?: Edition.A, requested.text)
             scoped
         }
         super.selectAllTracks(definitions, mappedTrackInfo, supports, rendererMixedMimeTypeAdaptationSupports, params)
+    }
+}
+
+/** Same-language subtitle tracks (e.g. full and SDH) sometimes have identical names.
+ * Number only those collisions, near the front so narrow screens still distinguish them. */
+internal fun editionSubtitleOptions(tracks: List<TrackOption>): List<TrackOption> {
+    val counts = tracks.groupingBy { it.label }.eachCount()
+    val seen = mutableMapOf<String, Int>()
+    return tracks.sortedBy { it.edition }.map { track ->
+        if (counts[track.label] == 1) return@map track
+        val number = seen.getOrDefault(track.label, 0) + 1
+        seen[track.label] = number
+        val prefix = track.edition?.let { "$it · " }.orEmpty()
+        track.copy(label = "$prefix$number. ${track.label.removePrefix(prefix)}")
     }
 }
 

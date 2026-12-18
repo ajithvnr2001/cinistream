@@ -1,5 +1,6 @@
 package com.example.ui.player
 
+import com.example.model.Edition
 import com.example.model.JsonPlaylistItem
 import com.example.model.TrackOption
 import java.util.Locale
@@ -71,7 +72,8 @@ object AudioQualityBadgeFormatter {
         isExternalAudioActive: Boolean = false,
         audioDelayMs: Long = 0L,
         nightModeAudioEnabled: Boolean = false,
-        hasActiveSubtitles: Boolean = false
+        hasActiveSubtitles: Boolean = false,
+        subtitleEdition: Edition? = null
     ): AudioQualitySummary {
         val selectedAudio = audioTracks.firstOrNull { it.isSelected }
         val audioCode = resolveShortAudioCode(selectedAudio, isExternalAudioActive)
@@ -90,12 +92,13 @@ object AudioQualityBadgeFormatter {
             else -> "HD"
         }
         val qualityShort = selectedVideo?.edition?.let { "$it:$qualityCode" } ?: qualityCode
+        val cc = subtitleEdition?.let { "$it:CC" } ?: "CC"
 
         val isMinimalFallback = audioTracks.isEmpty() && videoTracks.isEmpty() && videoHeight <= 0 && !isExternalAudioActive
         val combined = when {
             isMinimalFallback && hasActiveSubtitles -> "Audio · CC · HD"
             isMinimalFallback -> "Audio · HD"
-            hasActiveSubtitles -> "$audioShort · CC · $qualityShort"
+            hasActiveSubtitles -> "$audioShort · $cc · $qualityShort"
             else -> "$audioShort · $qualityShort"
         }
 

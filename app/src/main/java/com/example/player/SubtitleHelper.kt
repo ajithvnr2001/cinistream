@@ -11,6 +11,8 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DataSource
+import androidx.media3.exoplayer.source.CompositeSequenceableLoaderFactory
+import androidx.media3.exoplayer.source.DefaultCompositeSequenceableLoaderFactory
 import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.MergingMediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
@@ -318,6 +320,16 @@ class SubtitleHelper(
     }
 }
 
+@OptIn(UnstableApi::class)
+internal fun ExternalSubtitle.configuration(playableUri: Uri, default: Boolean) =
+    MediaItem.SubtitleConfiguration.Builder(playableUri)
+        .setId(trackId)
+        .setMimeType(mimeType)
+        .setLabel("$label [$formatBadge]")
+        .setLanguage("und")
+        .setSelectionFlags(if (default) C.SELECTION_FLAG_DEFAULT else 0)
+        .build()
+
 /** Keep external tracks outside the embedded timestamp shifter and preserve the movie's duration. */
 @OptIn(UnstableApi::class)
 internal fun mergePlaybackSidecars(
@@ -325,7 +337,8 @@ internal fun mergePlaybackSidecars(
     audio: List<MediaSource>,
     subtitles: List<MediaItem.SubtitleConfiguration>,
     dataSourceFactory: DataSource.Factory,
-    loadErrorHandlingPolicy: LoadErrorHandlingPolicy
+    loadErrorHandlingPolicy: LoadErrorHandlingPolicy,
+    loaderFactory: CompositeSequenceableLoaderFactory = DefaultCompositeSequenceableLoaderFactory()
 ): MediaSource {
     if (audio.isEmpty() && subtitles.isEmpty()) return primary
     // Media3 1.11.1's lazy MediaItem subtitles can infer duration from the last cue's START.
@@ -338,7 +351,7 @@ internal fun mergePlaybackSidecars(
         }
     }
     return MergingMediaSource(
-        /* adjustPeriodTimeOffsets = */ true, /* clipDurations = */ false, *sources.toTypedArray()
+        /* adjustPeriodTimeOffsets = */ true, /* clipDurations = */ false, loaderFactory, *sources.toTypedArray()
     )
 }
 
@@ -412,6 +425,7 @@ object SubtitleMediaSourceBuilder {
             MimeTypes.TEXT_VTT -> "VTT"
             MimeTypes.TEXT_SSA -> "ASS"
             MimeTypes.APPLICATION_TTML -> "TTML"
+            MimeTypes.APPLICATION_TX3G -> "TX3G"
             MimeTypes.APPLICATION_CEA608 -> "CEA-608"
             MimeTypes.APPLICATION_CEA708 -> "CEA-708"
             MimeTypes.APPLICATION_MEDIA3_CUES -> "CUES"

@@ -656,8 +656,11 @@ fun PlayerScreen(
     val safeInsets = WindowInsets.statusBars.union(WindowInsets.navigationBars).union(WindowInsets.displayCutout)
     val tvOverscanHorizontal = if (isTv) 28.dp else 12.dp
     val tvOverscanVertical = if (isTv) 20.dp else 10.dp
-    val hasActiveSubtitles = (!playbackState.subtitlesDisabled && playbackState.subtitleTracks.any { it.isSelected }) ||
-        secondarySubtitleState.activeTrack != null
+    val activeSubtitle = playbackState.subtitleTracks.firstOrNull { !playbackState.subtitlesDisabled && it.isSelected }
+    val hasActiveSubtitles = activeSubtitle != null || secondarySubtitleState.activeTrack != null
+    // A longer B can be clipped in the middle of a cue. Its clearing sample will
+    // never arrive. Hide the final text at End, keeping the selection for replay.
+    val atMovieEnd = effectivePlaybackState.playbackState == Player.STATE_ENDED
 
     val isSoftwareDecoder = DecoderFallbackHelper.isSoftwareCodecName(playbackState.activeVideoDecoderName) ||
         playbackState.effectiveDecoderMode == VideoDecoderMode.SOFTWARE
@@ -905,7 +908,7 @@ fun PlayerScreen(
                 videoWidth = playbackState.videoWidth,
                 videoHeight = playbackState.videoHeight,
                 subtitlesDisabled = playbackState.subtitlesDisabled,
-                liveRawCues = liveRawCues,
+                liveRawCues = if (atMovieEnd || activeSubtitle == null) emptyList() else liveRawCues,
                 effectiveSubtitleAppearance = effectiveSubtitleAppearance,
                 showSubtitlePositionPanel = showSubtitlePositionPanel,
                 safeInsets = safeInsets,
@@ -971,7 +974,7 @@ fun PlayerScreen(
             isVolumeHudVisible = isVolumeHudVisible,
             isBrightnessHudVisible = isBrightnessHudVisible,
             brightnessPercent = brightnessPercent,
-            secondarySubtitleState = secondarySubtitleState,
+            secondarySubtitleState = if (atMovieEnd) SecondarySubtitleUiState() else secondarySubtitleState,
             effectiveSubtitleAppearance = effectiveSubtitleAppearance,
             channelZapBanner = channelZapBanner,
             upNextCountdown = upNextCountdown,
@@ -1114,7 +1117,8 @@ fun PlayerScreen(
                         playbackState.isExternalAudioActive,
                         playbackState.audioDelayMs,
                         nightModeAudioEnabled,
-                        hasActiveSubtitles
+                        hasActiveSubtitles,
+                        activeSubtitle?.edition
                     ) {
                         AudioQualityBadgeFormatter.format(
                             audioTracks = playbackState.audioTracks,
@@ -1123,7 +1127,8 @@ fun PlayerScreen(
                             isExternalAudioActive = playbackState.isExternalAudioActive,
                             audioDelayMs = playbackState.audioDelayMs,
                             nightModeAudioEnabled = nightModeAudioEnabled,
-                            hasActiveSubtitles = hasActiveSubtitles
+                            hasActiveSubtitles = hasActiveSubtitles,
+                            subtitleEdition = activeSubtitle?.edition
                         )
                     }
 

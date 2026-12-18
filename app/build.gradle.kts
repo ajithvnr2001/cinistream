@@ -16,8 +16,8 @@ android {
     applicationId = "com.aistudio.cinestream.vqxkpm"
     minSdk = 24
     targetSdk = 36
-    versionCode = 56
-    versionName = "1.56"
+    versionCode = 57
+    versionName = "1.57"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }

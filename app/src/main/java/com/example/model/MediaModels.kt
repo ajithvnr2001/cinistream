@@ -23,7 +23,16 @@ data class ExternalSubtitle(
     val mimeType: String,
     val formatBadge: String,
     val isLocalFile: Boolean = false
-)
+) {
+    val trackId: String get() = "ext_sub_$id"
+
+    companion object {
+        // A label (e.g. "English [SDH]") is not evidence of a sidecar. Media3 prefixes
+        // the ID once for each merge, including the outer edition and any audio sidecars.
+        private val taggedId = Regex("(?:[0-9]+:)*ext_sub_([^:]+)")
+        fun extractId(trackId: String?): String? = trackId?.let { taggedId.matchEntire(it)?.groupValues?.get(1) }
+    }
+}
 
 data class ExternalAudioTrack(
     val id: String,
@@ -287,7 +296,9 @@ data class EditionSource(
     val title: String,
     val uri: String,
     val format: StreamFormat,
-    val headers: Map<String, String> = emptyMap()
+    val headers: Map<String, String> = emptyMap(),
+    val subtitleUrl: String? = null,
+    val subtitleLabel: String? = null
 )
 
 data class TrackOption(

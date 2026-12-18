@@ -1,20 +1,21 @@
 # CineStream — Universal Cinema Media Player for Android Mobile & Android TV
 
-**CineStream** (`com.aistudio.cinestream.vqxkpm`, **v1.56 / versionCode 56**) is an Android video streaming and local media player built with Kotlin, Jetpack Compose, AndroidX Media3 (`1.11.1`), Cronet, NextLib FFmpeg and WireGuard.
+**CineStream** (`com.aistudio.cinestream.vqxkpm`, **v1.57 / versionCode 57**) is an Android video streaming and local media player built with Kotlin, Jetpack Compose, AndroidX Media3 (`1.11.1`), Cronet, NextLib FFmpeg and WireGuard.
 
 The R8 builds cover `arm64-v8a`, `armeabi-v7a` and `x86_64`. The **Preview** app installs alongside v1.53 with its own data. An in-place update requires the original signing certificate. See [build and release instructions](docs/RELEASE.md). The root APKs are historical builds.
 
 ## Download for Android phones and Android TV
 
-**For movies of different lengths, install `cinistream-v56-preview.apk`.** It updates the matching 1.54 and 1.55 Previews in place. Use the signed file in the 1.56 kit until its download appears on [GitHub Releases](https://github.com/ajithvnr2001/cinistream/releases). See [1.56 installation and test results](docs/RELEASE-v1.56.md).
+**Install `cinistream-v57-preview.apk` to choose picture, audio and subtitles independently.** It updates the matching 1.54–1.56 Previews in place. Use the signed file from the 1.57 kit or [GitHub Releases](https://github.com/ajithvnr2001/cinistream/releases) when published. See [1.57 installation and test results](docs/RELEASE-v1.57.md).
 
 | Signed APK (Android 7+) | What's included | Release files |
 | --- | --- | --- |
+| **[Download 1.57 Preview](https://github.com/ajithvnr2001/cinistream/releases/download/v1.57/cinistream-v57-preview.apk)** | Mix any available picture, soundtrack and subtitle track from either movie, or turn captions off. Different lengths work. | [1.57 notes, source, checksums and QA](https://github.com/ajithvnr2001/cinistream/releases/tag/v1.57) |
 | **[Download 1.56 Preview](https://github.com/ajithvnr2001/cinistream/releases/download/v1.56/cinistream-v56-preview.apk)** | Mix any supported picture and soundtrack across two movies of different lengths. | [1.56 notes, source, checksums and QA](https://github.com/ajithvnr2001/cinistream/releases/tag/v1.56) |
 | **[Download 1.55 Preview](https://github.com/ajithvnr2001/cinistream/releases/download/v1.55/cinistream-v55-preview.apk)** | All 1.54 fixes, plus independent picture and sound from two editions of a movie. | [1.55 notes, checksums and QA](https://github.com/ajithvnr2001/cinistream/releases/tag/v1.55) |
 | **[Download 1.54 Preview](https://github.com/ajithvnr2001/cinistream/releases/download/v1.54/cinistream-v54-preview.apk)** | Playback, decoder, TV and stream recovery fixes. | [1.54 notes, checksums and QA](https://github.com/ajithvnr2001/cinistream/releases/tag/v1.54) |
 
-Version 1.55 limits runtime differences to at most two seconds. The `-unsigned.apk` files require signing. [Installation, verification, source and publishing guide](docs/PREVIEW_RELEASES.md).
+Versions 1.55 and 1.56 take captions from A only. Version 1.55 also limits runtime differences to two seconds. The `-unsigned.apk` files require signing. [Installation, verification, source and publishing guide](docs/PREVIEW_RELEASES.md).
 
 ---
 
@@ -24,10 +25,11 @@ Version 1.55 limits runtime differences to at most two seconds. The `-unsigned.a
 
 1. Play the first edition (**A**). Open the audio and resolution button in the player bar, for example **EN · 1080p**. On TV, focus it and press **OK**.
 2. Choose **Mix editions**. Paste a direct movie URL and choose **Combine**, use **Open file**, or select a movie from a [loaded playlist](docs/PLAYLIST_AND_CDN_GUIDE.md#two-editions-of-the-same-movie).
-3. Pick a video and an audio track independently. For example, select **A · 1080p** with **B · Tamil**, then **B · 2160p** with **A · English**. Each **Auto** choice stays within its own edition. The player badge shows audio first: **B:TA · A:1080p**.
-4. Use **Sync** for a constant audio offset. **Remove B** returns to A at the current position. A owns subtitles and watch history. **Resume** keeps B in the same app session; opening a fresh session starts with A alone.
+3. Pick **Resolution** and **Audio** independently. Try **A · 1080p** with **B · Tamil**, or **B · 2160p** with **A · English**. Each **Auto** stays within its own edition.
+4. Choose **Subtitles** next to **Remove B**. Select any available **A** or **B** caption row, or **Off**. Changing sound or picture keeps that choice. For example, **B:TA · A:CC · B:4K** means Tamil audio from B, captions from A and B's 4K picture. Duplicate names within one movie are numbered.
+5. Use **Sync** for audio and **Subtitles → Subtitle Delay** for captions. **Load File** and **Subtitle URL** add tracks to A. **Dual Subtitles** has its own top overlay. **Remove B** returns to A at the current position. A owns history. **Resume** keeps B in the same app session; a fresh session starts with A alone.
 
-**Different lengths work in 1.56.** Start the copy whose full length you want as A. If B ends first, the player uses A's tracks for the remainder. Rewinding before B's end restores the mix. A longer B stops with A. Both copies must be seekable, single-period, on-demand movies with known durations. Different edits or playback speeds may still cause sync problems. Available resolutions, HDR and Dolby Vision depend on the sources and device.
+**Different lengths work.** Start the copy whose full length you want as A. If B ends first, A continues using its last choices, including its own captions or Off. Rewind into the overlap to restore the mix. A longer B stops with A. Both copies must be seekable, single-period, on-demand movies with known durations. Different cuts or playback speeds can cause sync problems. Available tracks, resolutions, HDR and Dolby Vision depend on the sources and device.
 
 ### Editorial Cinema UI (v1.25 — 35mm Screening Room)
 - **Intentional Dark-Room Palette:** Warm carbon matte surfaces (`#09090B` / `#121215` / `#1A1A1F`), warm archival ivory ink (`#F4F1EA`), and projector tungsten gold (`#E8A435`) with whisper-thin `0.75dp` hairlines—eliminating glare and nested boxed-card clutter on both OLED phones and living-room TVs.
@@ -82,8 +84,8 @@ Version 1.55 limits runtime differences to at most two seconds. The `-unsigned.a
 
 | Document | Description |
 | :--- | :--- |
-| [**1.56 Preview**](docs/RELEASE-v1.56.md) | Mix different lengths, test transitions and install the update. |
-| [**Preview downloads and publishing**](docs/PREVIEW_RELEASES.md) | Install, test, get source and publish 1.56 with the single `publish-cinistream.py` for all three Previews. |
+| [**1.57 Preview**](docs/RELEASE-v1.57.md) | Mix picture, audio and subtitles from two movies, test transitions and install the update. |
+| [**Preview downloads and publishing**](docs/PREVIEW_RELEASES.md) | Install, test, get source and publish 1.57 with `publish-cinistream.py` for all four Previews. |
 | [**Builds and releases**](docs/RELEASE.md) | Preview and original-package APKs, verification, signing, CI and device checks. |
 | [**Architecture & Codebase Guide**](docs/ARCHITECTURE.md) | MVVM architecture, playback and recovery, modular UI hosts, Room and Keystore persistence. |
 | [**Decoder, Transport & Playback Engine**](docs/DECODER_AND_PLAYBACK_ENGINE.md) | Media3 `1.11.1`, Play Services Cronet HTTP/3 + `QuicThroughputWatchdog`, v1.51 `VideoFreezeWatchdog` & surface-safe 3-tier recovery, HDR10/Dolby Vision SDR tone mapping (`HdrToneMappingEngine` / `HdrToneMapGlEffect`) & TV multi-codec/ABR stabilization, v1.49–v1.50 `AutoSyncEngine` / `MkvSyncInspector` / `SpeechVadAudioProcessor`, v1.46 `SubtitlePlacementEngine`, v1.45 `VideoResizeEngine`, v1.40 `ParallelPrefetchEngine`, `NordLynxEngine` WireGuard + DoH, NextLib FFmpeg 10-bit, `FrameDropAnalyzer`, `AudioSyncMediaSource`, `ExternalAudioMediaSource`, Night Mode DSP, HLS subtitle transcoding, and 8×/4×→1× resumable offline downloads. |
@@ -146,7 +148,7 @@ adb install -r app/build/outputs/apk/preview/app-preview.apk
 | **Seek −N / +N** *(dynamic 5s / 10s / 15s / 30s)* | Center dynamic curved-arrow buttons or double-tap left / right side (side-anchored cumulative counter) | `DPAD_LEFT` / `DPAD_RIGHT` or `MEDIA_REWIND` / `MEDIA_FAST_FORWARD` |
 | **Previous / Next Episode, Film, or Channel** | Flanking Previous / Next buttons beside Rewind/Forward (auto-shown for Series, Collections & M3U playlists) | Focus flanking Prev / Next buttons → `OK` (or `CHANNEL_UP` / `CHANNEL_DOWN` for M3U) |
 | **Audio, Subtitles & Resolution (One-Tap)** | Tap combined bottom-bar pill (`EN · 1080p` / `EN · CC · 1080p`) → side-by-side Audio + Subtitles (left) & Resolution (right) sheet, plus **Import & Style** for `.srt`/URL, dual subs, offset & styling | Focus bottom-bar pill → `OK` (or press hardware `CAPTIONS` key for Subtitle Settings; restores focus cleanly on close) |
-| **Mix editions** | Audio and resolution → **Mix editions** → URL, file or movie. Choose audio and video separately. | **OK** on the same button. In the picker, start at **Open file**, move up for URL or down for movies. Select **Remove B** to finish. |
+| **Mix editions** | Audio and resolution → **Mix editions** → URL, file or movie. Choose audio, video and **Subtitles** separately. | **OK** on the same button. In the picker, start at **Open file**, move up for URL or down for movies. In the footer choose **Subtitles** for A/B/Off or **Remove B** to finish. |
 | **Hold 2.0× Speed** | Press and hold anywhere on video | Speed menu in player bar |
 | **Precision Timeline Scrub** | Drag `CinemaSeekBar` or tap `-1m`/`+1m` | Focus SeekBar + hold `DPAD_LEFT` / `DPAD_RIGHT` |
 | **Aspect Ratio / Cinema Zoom** | Tap **Fit / Crop / Cinema / Stretch / 16:9 / 4:3** pill (or 2-finger pinch `1.0×–2.5×`, auto full camera-cutout fill in fullscreen) | Focus **Aspect / Zoom** pill → `OK` to open the **non-dimming TV Resize & Zoom bar** (`Fit`..`4:3`, `−5%`/`+5%` `100%–160%` fine zoom, `100%`/`135%`/`145%`/`155%` presets & Reset) |
@@ -196,6 +198,8 @@ adb install -r app/build/outputs/apk/preview/app-preview.apk
 
 ## Version History Highlights
 
+- **[v1.57](docs/RELEASE-v1.57.md):** Choose captions from A, B or Off with any available picture and soundtrack, including playlist subtitles and HLS text renditions.
+- **[v1.56](docs/RELEASE-v1.56.md):** Mix movies of different lengths. A owns the timeline; rewind restores a shorter B.
 - **[v1.55](docs/RELEASE-v1.55.md):** Mix audio and video across two editions, switch quality per edition, restore A on removal, and keep captions available after switching them off and back on.
 - **v1.54:** URL correction and MPEG-TS playback fixes, native x86_64 codecs, offline sample, YouTube handoff, XMLTV refresh, stricter IMDb matching, faster mirror recovery and clearer audio and transport indicators.
 - **v1.53 (`cinistream-v53.apk`):** YouTube API integration and S3 storage configuration.

@@ -56,6 +56,8 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -275,7 +277,7 @@ fun SubtitleSheet(
 
                 SubtitleTrackRow(
                     label = stringResource(R.string.subtitle_off),
-                    detail = "Hide captions",
+                    detail = if (secondarySubtitleState.activeTrack == null) "Hide captions" else "Keep dual overlay",
                     badge = null,
                     isSelected = subtitlesDisabled || subtitleTracks.none { it.isSelected },
                     isOffRow = true,
@@ -904,6 +906,7 @@ private fun SubtitleTrackRow(
         modifier = Modifier
             .fillMaxWidth()
             .tvFocusHighlight(shape = RoundedCornerShape(12.dp), focusedScale = 1.02f)
+            .semantics { selected = isSelected }
             .testTag(testTag),
         shape = RoundedCornerShape(12.dp),
         color = if (isSelected) MaterialTheme.colorScheme.tertiaryContainer else ObsidianSurfaceHigh,
@@ -1042,5 +1045,4 @@ private fun SubtitlePercentControlRow(
         }
     }
 }
-
 

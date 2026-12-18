@@ -75,6 +75,43 @@ class EditionControlsTest {
     }
 
     private val primary = "https://a.example/ocean.mp4"
+
+    @Test fun sameLanguageCaptionsSwitchIndependentlyAndOffClearsTheSelectedRow() {
+        val selected = androidx.compose.runtime.mutableStateOf<Edition?>(Edition.A)
+        var openedSubtitles = false
+        val captions = Edition.entries.map { edition ->
+            TrackOption("caption-$edition", 3 + edition.ordinal, 0, "$edition · English", "Embedded · SRT", "en",
+                isSelected = false, edition = edition)
+        }
+        val tamil = TrackOption("ta", 1, 0, "B · Tamil", "AAC", "ta", true, edition = Edition.B)
+        val hd = TrackOption("hd", 0, 0, "A · 1080p", "AVC", null, true, edition = Edition.A)
+        ui.setContent {
+            CineStreamTheme {
+                AudioQualitySheetContent(
+                    audioTracks = listOf(tamil), videoTracks = listOf(hd), videoHeight = 1080,
+                    editionMix = EditionMixState(titleB = "Ocean"),
+                    subtitleTracks = captions.map { it.copy(isSelected = it.edition == selected.value) },
+                    subtitlesDisabled = selected.value == null,
+                    onSelectSubtitleTrack = { selected.value = it.edition }, onDisableSubtitles = { selected.value = null },
+                    onMixEditions = {}, onOpenSubtitleSettings = { openedSubtitles = true },
+                    onSelectAudioTrack = { error("audio changed") }, onSelectVideoTrack = { error("video changed") },
+                    onOpenMoreSettings = {}, onDismiss = {}
+                )
+            }
+        }
+        ui.onNodeWithText("B:TA · A:CC · A:1080p").assertIsDisplayed()
+        ui.onNodeWithTag("mix_subtitles").assertIsDisplayed().performClick()
+        ui.runOnIdle { assertTrue(openedSubtitles) }
+        ui.onNodeWithText("B · English").assertIsNotSelected().performScrollTo().performClick()
+        ui.onNodeWithText("B · English").assertIsSelected()
+        ui.onNodeWithText("A · English").assertIsNotSelected()
+        ui.onNodeWithText("B:TA · B:CC · A:1080p").assertIsDisplayed()
+        ui.onNodeWithTag("audio_quality_subtitle_off").performScrollTo().performClick().assertIsSelected()
+        ui.onNodeWithText("B · English").assertIsNotSelected()
+        ui.onNodeWithText("B:TA · A:1080p").assertIsDisplayed()
+        ui.onNodeWithText("A · English").performScrollTo().performClick().assertIsSelected()
+        assertEquals(Edition.A, selected.value)
+    }
     private val attached = mutableListOf<EditionSource>()
     private var fileRequested = false
 

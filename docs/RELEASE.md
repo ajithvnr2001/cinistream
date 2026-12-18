@@ -1,10 +1,10 @@
 # Building and releasing CineStream
 
-See [1.56 Preview](RELEASE-v1.56.md) for the current APK and results. Use [Preview downloads and publishing](PREVIEW_RELEASES.md) for the combined 1.54–1.56 kit and its single Python publisher.
+See [1.57 Preview](RELEASE-v1.57.md) for the current APK and results. Use [Preview downloads and publishing](PREVIEW_RELEASES.md) for the combined 1.54–1.57 kit and its single Python publisher.
 
 Use JDK 21, the checked-in Gradle wrapper, Android SDK platform 36.1, build tools 36.0.0 and Python 3. Run from the project root. No account or service key is needed for the normal build. Use a clean workspace with the example defaults for redistributable builds.
 
-Release notes: [1.56 — Different running times](RELEASE-v1.56.md) · [1.55 — Mix editions](RELEASE-v1.55.md) · [1.54 — Playback and reliability](RELEASE-v1.54.md).
+Release notes: [1.57 — Independent subtitles](RELEASE-v1.57.md) · [1.56 — Different running times](RELEASE-v1.56.md) · [1.55 — Mix editions](RELEASE-v1.55.md) · [1.54 — Playback and reliability](RELEASE-v1.54.md).
 
 ```sh
 ./gradlew --no-configuration-cache :app:testDebugUnitTest :app:lintDebug \
@@ -41,7 +41,7 @@ Use a minified build on a phone and Android TV. Record the device, Android versi
 3. Compare the displayed picture with Stats → rendered buffers. Preview builds also report `CineFrames` in logcat. Playback position, callbacks and black screenshots alone cannot establish what reached the display.
 4. Test provider rejection and handoff, playlist import, asynchronous EPG updates and programme counts, ambiguous and explicit metadata, singular search results, transport labels against known servers and a failing primary with a healthy mirror.
 5. Verify remote focus, audio/subtitle selection, delays, quality selection, recovery, pause and resume, including HDR/Dolby Vision on capable hardware.
-6. Follow the [two-edition checks](TESTING_AND_TROUBLESHOOTING.md#15-mixing-two-movie-editions). Cover MP4, MKV, adaptive HLS, both length orders, crossing the shorter source's end by playback and by seek, file picker cancellation, independent playlist headers and recovery from unavailable B. Check that A's subtitles and selections survive attachment and removal.
+6. Follow the [two-edition checks](TESTING_AND_TROUBLESHOOTING.md#15-mixing-two-movie-editions). Cover MP4, MKV, adaptive HLS, both length orders, crossing the shorter source's end by playback and by seek, file picker cancellation, independent playlist headers and recovery from unavailable B. Verify A/B/Off captions on the actual display with each picture and soundtrack. Check that A's selections survive attachment and removal, and a clipped cue clears when playback ends.
 7. Seed **Continue Watching** in the previous Preview and update it with `adb install -r` using the same Preview signer. Resume the movie, mix in B, restart the process and check that only A is in history and the player starts with A alone.
 
 ## Lint follow-up by component

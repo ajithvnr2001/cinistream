@@ -41,6 +41,8 @@ import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.LoadEventInfo
 import androidx.media3.exoplayer.source.MediaLoadData
 import androidx.media3.exoplayer.source.MediaSource
+import androidx.media3.exoplayer.text.TextOutput
+import androidx.media3.exoplayer.text.TextRenderer
 import androidx.media3.exoplayer.trackselection.AdaptiveTrackSelection
 import androidx.media3.exoplayer.upstream.DefaultAllocator
 import androidx.media3.exoplayer.upstream.DefaultBandwidthMeter
@@ -56,6 +58,7 @@ import com.example.model.ExternalSubtitle
 import com.example.model.StreamFormat
 import com.example.model.TrackOption
 import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.FfmpegLibrary
+import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.FfmpegVideoRenderer
 import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.NextRenderersFactory
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -76,6 +79,22 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
+
+/** Keep NextLib's A/V renderers. Media3 1.11.1 sends the final period end only to a
+ * TextRenderer, not to NextLib's offset wrapper. Otherwise a cue starting before A's
+ * end can keep playback running until the cue expires. We already shift cues upstream. */
+@OptIn(UnstableApi::class)
+internal open class CineRenderersFactory(context: Context) : NextRenderersFactory(context) {
+    final override fun buildTextRenderers(
+        context: Context,
+        output: TextOutput,
+        outputLooper: Looper,
+        extensionRendererMode: Int,
+        out: ArrayList<Renderer>
+    ) {
+        out.add(TextRenderer(output, outputLooper))
+    }
+}
 
 /**
  * Rapidly-updating timeline position state kept isolated from [PlayerPlaybackState] so 500ms
@@ -553,7 +572,7 @@ class CinePlayerManager(context: Context) {
     // NextRenderersFactory injects native FFmpeg software video (10-bit HEVC Main10, AV1, H.264, VP9)
     // and audio (DTS, AC-3, E-AC-3, TrueHD, FLAC) renderers right behind platform HW MediaCodec.
     // Audio & embedded subtitle sync are handled upstream at the SampleStream layer via AudioSyncMediaSource.
-    private val renderersFactory = object : NextRenderersFactory(context) {
+    private val renderersFactory = object : CineRenderersFactory(context) {
         override fun buildVideoRenderers(
             context: Context,
             extensionRendererMode: Int,
@@ -577,6 +596,17 @@ class CinePlayerManager(context: Context) {
             // Keep the stationary surface owned by MediaCodec. This does not affect audio.
             if (!isFfmpegExtensionAvailable) {
                 out.removeAll { it !is MediaCodecVideoRenderer }
+            } else if (useEmulatorAvcWorkaround) {
+                // NextLib checks the input packet's timestamp when pruning frames after
+                // a seek. Frame-threading and B-frame reordering can leave a paused preview
+                // behind the new cue. Bound the queue on the software-only AVC workaround.
+                val index = out.indexOfFirst { it is FfmpegVideoRenderer }
+                if (index >= 0) {
+                    out[index] = FfmpegVideoRenderer(
+                        allowedVideoJoiningTimeMs, eventHandler, eventListener, MAX_DROPPED_VIDEO_FRAME_COUNT_TO_NOTIFY,
+                        Runtime.getRuntime().availableProcessors().coerceIn(1, 2), 4, 4
+                    )
+                }
             }
             // Replace platform MediaCodecVideoRenderer at index 0 across ALL Android API levels (24+)
             // with an HDR-aware subclass that:
@@ -912,10 +942,10 @@ class CinePlayerManager(context: Context) {
                         // B's rows are intentionally hidden when attaching beyond its end.
                         val hasB = currentTracks.groups.any {
                             editionOf(it.mediaTrackGroup.id) == Edition.B && it.isSupported &&
-                                (it.type == C.TRACK_TYPE_VIDEO || it.type == C.TRACK_TYPE_AUDIO)
+                                (it.type == C.TRACK_TYPE_VIDEO || it.type == C.TRACK_TYPE_AUDIO || it.type == C.TRACK_TYPE_TEXT)
                         }
                         if (!hasB) {
-                            removeEditionB("No supported video or audio in B. Returned to A.")
+                            removeEditionB("No supported tracks in B. Returned to A.")
                             return
                         }
                         _state.update { it.copy(editionMix = it.editionMix.copy(loading = false)) }
@@ -1004,8 +1034,9 @@ class CinePlayerManager(context: Context) {
 
             val targetSubId = pendingAutoSelectSubtitleId
             if (targetSubId != null) {
-                val match = _state.value.subtitleTracks.firstOrNull { it.id == targetSubId || it.id.endsWith(":$targetSubId") }
-                    ?: _state.value.subtitleTracks.lastOrNull { it.isExternal }
+                val match = _state.value.subtitleTracks.firstOrNull {
+                    it.edition != Edition.B && ExternalSubtitle.extractId(it.id) == targetSubId
+                }
                 if (match != null) {
                     pendingAutoSelectSubtitleId = null
                     selectSubtitleTrack(match)
@@ -1083,6 +1114,16 @@ class CinePlayerManager(context: Context) {
             val isDecErr = DecoderFallbackHelper.isDecoderError(error)
             val failedCodec = if (isDecErr) DecoderFallbackHelper.extractFailedDecoderName(error) else null
 
+            // An optional B playlist caption can fail even during initial preparation.
+            // Retry once without that file before giving up the entire second movie.
+            val session = mix
+            if (!isDecErr && session?.subtitleB != null) {
+                val retry = session.withoutSubtitleB()
+                mix = retry
+                onEditionError?.invoke("Retrying without B’s playlist subtitle.")
+                reprepareEditions(retry.picksAt(player.currentPosition))
+                return
+            }
             // A merged load failure may be from either child. Retry A alone first, without
             // dropping A's sidecars, failing over its mirror or forwarding B's URL as an error.
             if (mix != null && !isDecErr) {
@@ -1471,11 +1512,11 @@ class CinePlayerManager(context: Context) {
         videoFreezeWatchdog.markSeekOrTransition(SystemClock.elapsedRealtime(), resetConsecutiveBudget = true)
         trackSelector.updatePicks(active)
         _state.update { it.copy(editionMix = it.editionMix.copy(pastB = pastB)) }
-        // With A/A already selected, no renderer changes and no onTracksChanged is sent.
+        // With every selection already on A, no onTracksChanged is sent.
         refreshTrackList(currentTracks)
     }
 
-    fun attachEditionB(source: EditionSource) {
+    fun attachEditionB(source: EditionSource, subtitleB: ExternalSubtitle? = null) {
         val primary = getActiveResolvedUrl() ?: return
         if (mix != null) return
         val duration = player.duration
@@ -1500,9 +1541,9 @@ class CinePlayerManager(context: Context) {
         val initial = EditionPicks(
             video = if (locked) selectedPrimaryTrack(C.TRACK_TYPE_VIDEO) else trackSelector.picks?.video,
             audio = selectedPrimaryTrack(C.TRACK_TYPE_AUDIO),
-            text = selectedPrimaryTrack(C.TRACK_TYPE_TEXT)
+            text = if (_state.value.subtitlesDisabled) null else selectedPrimaryTrack(C.TRACK_TYPE_TEXT)
         )
-        mix = EditionSession(source, duration, initial)
+        mix = EditionSession(source, duration, initial, subtitleB = subtitleB)
         reprepareEditions(initial)
     }
 
@@ -1564,10 +1605,10 @@ class CinePlayerManager(context: Context) {
         mediaTitle: String = "",
         preserveSession: Boolean = false
     ) {
+        val addedSubtitle = autoSelectSubtitleId != null && autoSelectSubtitleId != lastAutoSelectSubtitleId
         if (!preserveSession || mediaUri != candidateUrls.firstOrNull()) {
             clearEditionSession()
         } else {
-            val addedSubtitle = autoSelectSubtitleId != null && autoSelectSubtitleId != lastAutoSelectSubtitleId
             requestedEditionPicks?.let { picks ->
                 val audio = if (autoSelectAudioId != lastAutoSelectAudioId) null else picks.audio
                 updateEditionPicks(picks.copy(audio = audio, text = picks.text.takeUnless { addedSubtitle }), reselect = false)
@@ -1662,6 +1703,7 @@ class CinePlayerManager(context: Context) {
             .buildUpon()
             .clearOverridesOfType(C.TRACK_TYPE_VIDEO)
             .clearOverridesOfType(C.TRACK_TYPE_AUDIO)
+            .apply { if (!preserveSession) clearOverridesOfType(C.TRACK_TYPE_TEXT) }
             .build()
 
         // Apply per-URL CDN headers (or clear stale headers from previous session)
@@ -1675,6 +1717,7 @@ class CinePlayerManager(context: Context) {
             startPositionMs = startPositionMs,
             autoPlay = autoPlay,
             autoSelectSubtitleId = autoSelectSubtitleId,
+            selectNewSubtitle = addedSubtitle,
             autoSelectAudioId = autoSelectAudioId,
             resetSessionCounters = true
         )
@@ -2520,7 +2563,8 @@ class CinePlayerManager(context: Context) {
         resetSessionCounters: Boolean,
         forceResetRenderer: Boolean = false,
         externalAudios: List<ExternalAudioTrack> = lastLoadedExternalAudios,
-        autoSelectAudioId: String? = lastAutoSelectAudioId
+        autoSelectAudioId: String? = lastAutoSelectAudioId,
+        selectNewSubtitle: Boolean = false
     ) {
         resetEditionCallbacks()
         val generation = sourceGeneration
@@ -2528,7 +2572,7 @@ class CinePlayerManager(context: Context) {
         if (session != null) trackSelector.updatePicks(session.picksAt(startPositionMs), reselect = false)
         val picks = trackSelector.picks
         val keepTextOff = picks != null && C.TRACK_TYPE_TEXT in player.trackSelectionParameters.disabledTrackTypes
-        pendingAutoSelectSubtitleId = autoSelectSubtitleId.takeIf { !keepTextOff && picks?.text == null }
+        pendingAutoSelectSubtitleId = autoSelectSubtitleId.takeIf { !keepTextOff && (picks == null || selectNewSubtitle) }
         pendingAutoSelectAudioId = autoSelectAudioId.takeIf { picks?.audio == null }
         renderedFirstFrame = false
         lastFrameReportMs = 0L
@@ -2549,13 +2593,7 @@ class CinePlayerManager(context: Context) {
         val subtitleConfigs = externalSubtitles.mapIndexed { index, (sub, playableUri) ->
             val isTarget = sub.id == autoSelectSubtitleId ||
                 (autoSelectSubtitleId == null && index == externalSubtitles.lastIndex)
-            MediaItem.SubtitleConfiguration.Builder(playableUri)
-                .setId(sub.id)
-                .setMimeType(sub.mimeType)
-                .setLabel("${sub.label} [${sub.formatBadge}]")
-                .setLanguage("und")
-                .setSelectionFlags(if (isTarget) C.SELECTION_FLAG_DEFAULT else 0)
-                .build()
+            sub.configuration(playableUri, default = isTarget)
         }
 
         val safeStart = startPositionMs.coerceAtLeast(0L)
@@ -2630,7 +2668,8 @@ class CinePlayerManager(context: Context) {
                 .setUri(Uri.parse(targetUrl))
                 .setMimeType(MimeTypes.APPLICATION_M3U8)
                 .build()
-            hlsMediaSourceFactory.createMediaSource(baseItem)
+            val hls = hlsMediaSourceFactory.createMediaSource(baseItem)
+            if (session != null) EditionHlsMediaSource(hls) else hls
         } else {
             val mediaItemBuilder = MediaItem.Builder().setUri(Uri.parse(targetUrl))
             if (mimeType != null) {
@@ -2664,10 +2703,12 @@ class CinePlayerManager(context: Context) {
                 context = appContext,
                 primary = primary,
                 secondary = session.secondary,
+                subtitleB = session.subtitleB,
                 durationA = session.durationA,
                 client = streamingOkHttpClient,
                 bandwidthMeter = bandwidthMeter,
                 audioDelayUs = { audioDelayUs.get() },
+                subtitleDelayUs = { subtitleDelayUs.get() },
                 onFirstTrackPts = { type, pts -> autoSyncEngine.recordFirstTrackPts(type, pts) },
                 onDurationB = { duration -> mainHandler.post { onEditionDuration(generation, duration) } },
                 onInvalid = { reason ->
@@ -3442,22 +3483,29 @@ class CinePlayerManager(context: Context) {
     }
 
     fun selectSubtitleTrack(option: TrackOption) {
+        if (option !in _state.value.subtitleTracks) return
         val group = currentTracks.groups.getOrNull(option.groupIndex) ?: return
         if (group.type != C.TRACK_TYPE_TEXT || option.trackIndex !in 0 until group.length) return
-        requestedEditionPicks?.let { picks ->
-            val text = EditionTrack.from(group.mediaTrackGroup, option.trackIndex, picks.mixed)
-            updateEditionPicks(picks.copy(text = text))
-        }
-        player.trackSelectionParameters = player.trackSelectionParameters
-            .buildUpon()
+        pendingAutoSelectSubtitleId = null
+        val builder = player.trackSelectionParameters.buildUpon()
             .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
             .clearOverridesOfType(C.TRACK_TYPE_TEXT)
-            .addOverride(TrackSelectionOverride(group.mediaTrackGroup, listOf(option.trackIndex)))
-            .build()
+        val picks = requestedEditionPicks
+        if (picks != null) {
+            // Media3 reapplies overrides *after* selectAllTracks. An override for B here
+            // would pin B across the boundary even after the selector had restored A.
+            val text = EditionTrack.from(group.mediaTrackGroup, option.trackIndex, picks.mixed)
+            updateEditionPicks(picks.copy(text = text))
+        } else {
+            builder.addOverride(TrackSelectionOverride(group.mediaTrackGroup, listOf(option.trackIndex)))
+        }
+        player.trackSelectionParameters = builder.build()
+        autoSyncEngine.resetTimelineAfterSeekOrOffsetChange()
         _state.update { it.copy(subtitlesDisabled = false) }
     }
 
     fun disableSubtitles() {
+        pendingAutoSelectSubtitleId = null
         requestedEditionPicks?.let { updateEditionPicks(it.copy(text = null), reselect = false) }
         player.trackSelectionParameters = player.trackSelectionParameters
             .buildUpon()
@@ -3641,7 +3689,7 @@ class CinePlayerManager(context: Context) {
                     }
 
                     C.TRACK_TYPE_TEXT -> {
-                        val isExternal = format.label?.contains("[") == true
+                        val isExternal = ExternalSubtitle.extractId(format.id) != null
                         val langName = format.language?.let {
                             Locale.forLanguageTag(it).displayLanguage.takeIf { d -> d.isNotBlank() && d != "und" }
                         }
@@ -3649,7 +3697,7 @@ class CinePlayerManager(context: Context) {
                             ?: langName
                             ?: "Subtitle Track ${subList.size + 1}"
                         val detail = if (isExternal) {
-                            "Loaded External Subtitle"
+                            "External subtitle"
                         } else {
                             "Embedded · ${SubtitleMediaSourceBuilder.formatSubtitleCodecLabel(format.sampleMimeType, format.codecs)}"
                         }
@@ -3658,11 +3706,12 @@ class CinePlayerManager(context: Context) {
                                 id = format.id ?: "t_${groupIdx}_$trackIdx",
                                 groupIndex = groupIdx,
                                 trackIndex = trackIdx,
-                                label = label,
+                                label = prefix + label,
                                 detail = detail,
                                 language = format.language,
                                 isSelected = selected,
-                                isExternal = isExternal
+                                isExternal = isExternal,
+                                edition = edition
                             )
                         )
                     }
@@ -3679,7 +3728,7 @@ class CinePlayerManager(context: Context) {
             it.copy(
                 videoTracks = if (mixed == null) sortedVideo else editionVideoOptions(sortedVideo, mixed),
                 audioTracks = if (mixed == null) audioList else audioList.sortedBy { it.edition },
-                subtitleTracks = subList,
+                subtitleTracks = editionSubtitleOptions(subList),
                 subtitlesDisabled = disabled,
                 isExternalAudioActive = externalAudioActive
             )

@@ -11,6 +11,7 @@ import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.TransferListener
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.hls.HlsMediaSource
+import androidx.media3.exoplayer.source.ClippingMediaSource
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.FilteringMediaSource
 import androidx.media3.exoplayer.source.MediaSource
@@ -20,10 +21,8 @@ import com.example.model.EditionSource
 import com.example.model.StreamFormat
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
-import kotlin.math.abs
 
 internal object EditionCompatibility {
-    const val SAME_CUT = "Choose the same cut. The two running times differ."
     const val VOD_ONLY = "Choose two seekable, on-demand movies. Live streams cannot be mixed."
     const val UNAVAILABLE = "Could not play both editions. Returned to A."
 
@@ -36,19 +35,15 @@ internal object EditionCompatibility {
         else -> null
     }
 
-    fun timingError(durationA: Long, durationB: Long, seekable: Boolean, live: Boolean): String? = when {
-        live || !seekable || durationA <= 0 || durationB <= 0 -> VOD_ONLY
-        // Allow container padding, but don't silently truncate a movie or pair different cuts.
-        abs(durationA - durationB) > (durationA / 100).coerceIn(500L, 2_000L) -> SAME_CUT
-        else -> null
-    }
+    fun timingError(durationMs: Long, seekable: Boolean, live: Boolean): String? =
+        if (live || !seekable || durationMs <= 0) VOD_ONLY else null
 }
 
 /** Progressive containers report their true durations only after the first period is prepared. */
 @OptIn(UnstableApi::class)
 private class CheckedEditionSource(
     child: MediaSource,
-    private val durationA: Long,
+    private val onDurationB: (Long) -> Unit,
     private val onInvalid: (String) -> Unit
 ) : WrappingMediaSource(child) {
     override fun onChildSourceInfoRefreshed(newTimeline: Timeline) {
@@ -59,12 +54,13 @@ private class CheckedEditionSource(
         val window = newTimeline.getWindow(0, Timeline.Window())
         if (!window.isPlaceholder) {
             val problem = EditionCompatibility.timingError(
-                durationA, window.durationMs, window.isSeekable, window.isLive || window.isDynamic
+                window.durationMs, window.isSeekable, window.isLive || window.isDynamic
             )
             if (problem != null) {
                 onInvalid(problem)
                 return
             }
+            onDurationB(window.durationMs)
         }
         super.onChildSourceInfoRefreshed(newTimeline)
     }
@@ -81,6 +77,7 @@ internal fun mergeMovieEditions(
     bandwidthMeter: TransferListener,
     audioDelayUs: () -> Long,
     onFirstTrackPts: (Int, Long) -> Unit,
+    onDurationB: (Long) -> Unit,
     onInvalid: (String) -> Unit
 ): MediaSource {
     val http = OkHttpDataSource.Factory(client)
@@ -104,9 +101,23 @@ internal fun mergeMovieEditions(
     }
     val tracks = FilteringMediaSource(movie, setOf(C.TRACK_TYPE_VIDEO, C.TRACK_TYPE_AUDIO))
     val synced = AudioSyncMediaSource(tracks, audioDelayUs, onFirstTrackPts = onFirstTrackPts)
-    // A owns the seek bar, subtitle streams and resume history. Keep both on one player clock.
+    return mergeEditionTimelines(primary, synced, durationA, onDurationB, onInvalid)
+}
+
+/** A owns the timeline. Limit B's samples to A's end even if both renderers select B.
+ * Never clip the entire merge to the shorter source: A must still play beyond B. */
+@OptIn(UnstableApi::class)
+internal fun mergeEditionTimelines(
+    primary: MediaSource,
+    secondary: MediaSource,
+    durationA: Long,
+    onDurationB: (Long) -> Unit,
+    onInvalid: (String) -> Unit
+): MediaSource {
+    val checked = CheckedEditionSource(secondary, onDurationB, onInvalid)
+    val bounded = ClippingMediaSource.Builder(checked).setEndPositionMs(durationA).build()
     return MergingMediaSource(
         /* adjustPeriodTimeOffsets = */ true, /* clipDurations = */ false,
-        primary, CheckedEditionSource(synced, durationA, onInvalid)
+        primary, bounded
     )
 }

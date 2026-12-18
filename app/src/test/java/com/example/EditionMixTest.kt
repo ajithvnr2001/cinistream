@@ -22,6 +22,7 @@ import com.example.model.StreamFormat
 import com.example.model.TrackOption
 import com.example.player.EditionCompatibility
 import com.example.player.EditionPicks
+import com.example.player.EditionSession
 import com.example.player.EditionTrack
 import com.example.player.EditionTrackSelector
 import com.example.player.editionVideoOptions
@@ -45,16 +46,14 @@ import org.robolectric.annotation.Config
 class EditionMixTest {
     private val primary = "https://a.example/first.mp4"
 
-    @Test fun incompatibleCutsAndLiveWindowsAreRejectedButSmallPaddingIsAllowed() {
-        fun check(a: Long, b: Long) = EditionCompatibility.timingError(a, b, true, false)
-        assertNull(check(125_000, 125_021))
-        assertNull(check(10_000, 9_500))
-        assertNull(check(7_200_000, 7_202_000))
-        assertEquals(EditionCompatibility.SAME_CUT, check(7_200_000, 7_197_999))
-        assertEquals(EditionCompatibility.SAME_CUT, check(125_000, 10_000))
-        assertEquals(EditionCompatibility.VOD_ONLY, check(125_000, C.TIME_UNSET))
-        assertNotNull(EditionCompatibility.timingError(125_000, 125_000, false, false))
-        assertNotNull(EditionCompatibility.timingError(125_000, 125_000, true, true))
+    @Test fun onlySeekableVodWithAKnownDurationCanContributeTracks() {
+        for (duration in listOf(1L, 10_000L, 125_000L, 7_197_999L, 7_200_000L, 12_000_000L)) {
+            assertNull(EditionCompatibility.timingError(duration, true, false))
+        }
+        assertEquals(EditionCompatibility.VOD_ONLY, EditionCompatibility.timingError(C.TIME_UNSET, true, false))
+        assertEquals(EditionCompatibility.VOD_ONLY, EditionCompatibility.timingError(0L, true, false))
+        assertNotNull(EditionCompatibility.timingError(125_000L, false, false))
+        assertNotNull(EditionCompatibility.timingError(125_000L, true, true))
     }
 
     @Test fun acceptsDocumentsAndDirectMoviesButNotDuplicateOrProviderLinks() {
@@ -122,8 +121,7 @@ class EditionMixTest {
             // Constraining Auto must not hide or mark the other edition unsupported.
             assertEquals(groups.size, result.tracks.groups.count { it.isSupported })
             result.selections.map { selection ->
-                checkNotNull(selection)
-                List(selection.length()) { selection.getFormat(it).id }
+                if (selection == null) emptyList() else List(selection.length()) { selection.getFormat(it).id }
             }
         } finally {
             selector.release()
@@ -154,6 +152,59 @@ class EditionMixTest {
         val (video, sound) = select(EditionPicks(), video("0"), video("1"), audio("1", "ta"))
         assertTrue(video.all { it?.startsWith("0:") == true })
         assertEquals(listOf("1:ta"), sound)
+        val (_, tailAudio) = select(EditionPicks(pastB = true), video("0"), video("1"), audio("1", "ta"))
+        assertTrue(tailAudio.isEmpty())
+    }
+
+    private val secondary = EditionSource("B", "https://b.example/second.mp4", StreamFormat.MP4)
+
+    @Test fun shorterBReturnsToLastASelectionsAtItsEndAndRestoresTheMixOnRewind() {
+        val vA = video("0")
+        val vB = video("1")
+        val aA = audio("0", "en")
+        val aB = audio("1", "ta")
+        val original = EditionPicks(video = EditionTrack.from(vA, 0, true), audio = EditionTrack.from(aA, 0, true))
+        val attached = EditionSession(secondary, 125_000L, original, durationB = 10_000L)
+        for (v in listOf(vA, vB)) for (a in listOf(aA, aB)) {
+            val video = EditionTrack.from(v, 1, true)
+            val chosen = EditionPicks(video.edition, video, EditionTrack.from(a, 0, true))
+            val session = attached.select(chosen)
+            fun play(position: Long) = select(session.picksAt(position), vA, vB, aA, aB)
+            val before = play(9_999L)
+            assertEquals(listOf(listOf(v.getFormat(1).id), listOf(a.getFormat(0).id)), before)
+            val tail = listOf(listOf(if (v == vB) "0:720" else "0:1080"), listOf("0:en"))
+            assertEquals(tail, play(10_000L))
+            assertEquals(tail, play(120_000L))
+            assertEquals(before, play(2_000L))
+            assertEquals(tail, play(35_000L))
+            assertFalse(session.primary.mixed)
+        }
+    }
+
+    @Test fun autoAndSidecarsSurviveAnAttachmentInTheTailAndIndependentChanges() {
+        val external = EditionTrack.from(audio("0:1", "de"), 0, true)
+        val initial = EditionPicks(audio = external)
+        val attached = EditionSession(secondary, 7_200_000L, initial, durationB = 7_197_999L)
+        assertTrue(attached.picksAt(7_199_000L).pastB)
+        val mixed = attached.select(EditionPicks(Edition.B, audio = EditionTrack.from(audio("1", "ta"), 0, true)))
+        val tail = mixed.picksAt(7_198_000L)
+        assertEquals(Edition.A, tail.videoEdition)
+        assertNull(tail.video)
+        assertEquals(external, tail.audio)
+        val edited = mixed.select(mixed.requested.copy(audio = external))
+        assertEquals(Edition.B, edited.picksAt(0).videoEdition)
+        assertNull(edited.picksAt(0).video)
+        assertEquals(external, edited.picksAt(0).audio)
+        assertEquals(initial.copy(mixed = false), edited.primary)
+    }
+
+    @Test fun longerOrEqualBStaysSelectableThroughTheEndOfA() {
+        val requested = EditionPicks(videoEdition = Edition.B)
+        for (duration in listOf(125_000L, 125_001L, 3_600_000L)) {
+            val session = EditionSession(secondary, 125_000L, EditionPicks(), durationB = duration).select(requested)
+            assertEquals(requested, session.picksAt(124_999L))
+            assertNull(session.tailStartMs)
+        }
     }
 
     @Test fun nestedSidecarAndPrimarySelectionsSurviveAttachmentAndRemoval() {

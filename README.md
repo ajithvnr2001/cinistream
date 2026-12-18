@@ -1,17 +1,20 @@
 # CineStream — Universal Cinema Media Player for Android Mobile & Android TV
 
-**CineStream** (`com.aistudio.cinestream.vqxkpm`, **v1.55 / versionCode 55**) is an Android video streaming and local media player built with Kotlin, Jetpack Compose, AndroidX Media3 (`1.11.1`), Cronet, NextLib FFmpeg and WireGuard.
+**CineStream** (`com.aistudio.cinestream.vqxkpm`, **v1.56 / versionCode 56**) is an Android video streaming and local media player built with Kotlin, Jetpack Compose, AndroidX Media3 (`1.11.1`), Cronet, NextLib FFmpeg and WireGuard.
 
 The R8 builds cover `arm64-v8a`, `armeabi-v7a` and `x86_64`. The **Preview** app installs alongside v1.53 with its own data. An in-place update requires the original signing certificate. See [build and release instructions](docs/RELEASE.md). The root APKs are historical builds.
 
 ## Download for Android phones and Android TV
 
+**For movies of different lengths, install `cinistream-v56-preview.apk`.** It updates the matching 1.54 and 1.55 Previews in place. Use the signed file in the 1.56 kit until its download appears on [GitHub Releases](https://github.com/ajithvnr2001/cinistream/releases). See [1.56 installation and test results](docs/RELEASE-v1.56.md).
+
 | Signed APK (Android 7+) | What's included | Release files |
 | --- | --- | --- |
+| **[Download 1.56 Preview](https://github.com/ajithvnr2001/cinistream/releases/download/v1.56/cinistream-v56-preview.apk)** | Mix any supported picture and soundtrack across two movies of different lengths. | [1.56 notes, source, checksums and QA](https://github.com/ajithvnr2001/cinistream/releases/tag/v1.56) |
 | **[Download 1.55 Preview](https://github.com/ajithvnr2001/cinistream/releases/download/v1.55/cinistream-v55-preview.apk)** | All 1.54 fixes, plus independent picture and sound from two editions of a movie. | [1.55 notes, checksums and QA](https://github.com/ajithvnr2001/cinistream/releases/tag/v1.55) |
 | **[Download 1.54 Preview](https://github.com/ajithvnr2001/cinistream/releases/download/v1.54/cinistream-v54-preview.apk)** | Playback, decoder, TV and stream recovery fixes. | [1.54 notes, checksums and QA](https://github.com/ajithvnr2001/cinistream/releases/tag/v1.54) |
 
-Most people should install **1.55** directly. It can also update the signed 1.54 Preview while keeping your history. The `-unsigned.apk` files require signing. [Installation, verification, source and publishing guide](docs/PREVIEW_RELEASES.md).
+Version 1.55 limits runtime differences to at most two seconds. The `-unsigned.apk` files require signing. [Installation, verification, source and publishing guide](docs/PREVIEW_RELEASES.md).
 
 ---
 
@@ -24,7 +27,7 @@ Most people should install **1.55** directly. It can also update the signed 1.54
 3. Pick a video and an audio track independently. For example, select **A · 1080p** with **B · Tamil**, then **B · 2160p** with **A · English**. Each **Auto** choice stays within its own edition. The player badge shows audio first: **B:TA · A:1080p**.
 4. Use **Sync** for a constant audio offset. **Remove B** returns to A at the current position. A owns subtitles and watch history. **Resume** keeps B in the same app session; opening a fresh session starts with A alone.
 
-Use seekable, on-demand copies of the **same cut**. Different edits can drift even with similar running times. Available resolutions, HDR and Dolby Vision depend on the sources and device. See [v1.55 release notes](docs/RELEASE-v1.55.md).
+**Different lengths work in 1.56.** Start the copy whose full length you want as A. If B ends first, the player uses A's tracks for the remainder. Rewinding before B's end restores the mix. A longer B stops with A. Both copies must be seekable, single-period, on-demand movies with known durations. Different edits or playback speeds may still cause sync problems. Available resolutions, HDR and Dolby Vision depend on the sources and device.
 
 ### Editorial Cinema UI (v1.25 — 35mm Screening Room)
 - **Intentional Dark-Room Palette:** Warm carbon matte surfaces (`#09090B` / `#121215` / `#1A1A1F`), warm archival ivory ink (`#F4F1EA`), and projector tungsten gold (`#E8A435`) with whisper-thin `0.75dp` hairlines—eliminating glare and nested boxed-card clutter on both OLED phones and living-room TVs.
@@ -79,7 +82,8 @@ Use seekable, on-demand copies of the **same cut**. Different edits can drift ev
 
 | Document | Description |
 | :--- | :--- |
-| [**Preview downloads and publishing**](docs/PREVIEW_RELEASES.md) | Download either APK, install on a phone or TV, test playback, get the source and publish both releases. |
+| [**1.56 Preview**](docs/RELEASE-v1.56.md) | Mix different lengths, test transitions and install the update. |
+| [**Preview downloads and publishing**](docs/PREVIEW_RELEASES.md) | Install, test, get source and publish 1.56 with the single `publish-cinistream.py` for all three Previews. |
 | [**Builds and releases**](docs/RELEASE.md) | Preview and original-package APKs, verification, signing, CI and device checks. |
 | [**Architecture & Codebase Guide**](docs/ARCHITECTURE.md) | MVVM architecture, playback and recovery, modular UI hosts, Room and Keystore persistence. |
 | [**Decoder, Transport & Playback Engine**](docs/DECODER_AND_PLAYBACK_ENGINE.md) | Media3 `1.11.1`, Play Services Cronet HTTP/3 + `QuicThroughputWatchdog`, v1.51 `VideoFreezeWatchdog` & surface-safe 3-tier recovery, HDR10/Dolby Vision SDR tone mapping (`HdrToneMappingEngine` / `HdrToneMapGlEffect`) & TV multi-codec/ABR stabilization, v1.49–v1.50 `AutoSyncEngine` / `MkvSyncInspector` / `SpeechVadAudioProcessor`, v1.46 `SubtitlePlacementEngine`, v1.45 `VideoResizeEngine`, v1.40 `ParallelPrefetchEngine`, `NordLynxEngine` WireGuard + DoH, NextLib FFmpeg 10-bit, `FrameDropAnalyzer`, `AudioSyncMediaSource`, `ExternalAudioMediaSource`, Night Mode DSP, HLS subtitle transcoding, and 8×/4×→1× resumable offline downloads. |

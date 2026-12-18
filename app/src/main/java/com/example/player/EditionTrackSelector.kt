@@ -9,6 +9,7 @@ import androidx.media3.exoplayer.RendererCapabilities
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.exoplayer.trackselection.ExoTrackSelection
 import com.example.model.Edition
+import com.example.model.EditionSource
 import com.example.model.ExternalAudioTrack
 import com.example.model.TrackOption
 
@@ -55,7 +56,8 @@ internal data class EditionPicks(
     val video: EditionTrack? = null,
     val audio: EditionTrack? = null,
     val text: EditionTrack? = null,
-    val mixed: Boolean = true
+    val mixed: Boolean = true,
+    val pastB: Boolean = false
 ) {
     fun primaryOnly(previous: EditionPicks) = EditionPicks(
         video = if (videoEdition == Edition.A) video else previous.video,
@@ -63,6 +65,26 @@ internal data class EditionPicks(
         text = text,
         mixed = false
     )
+}
+
+/** Preserve the user's mix across B's end, including independent changes to A's tracks.
+ * In A's tail the merge is still attached, so track IDs retain the outer 0: prefix. */
+internal data class EditionSession(
+    val secondary: EditionSource,
+    val durationA: Long,
+    val requested: EditionPicks,
+    val primary: EditionPicks = requested.copy(mixed = false),
+    val durationB: Long? = null
+) {
+    val tailStartMs: Long? get() = durationB?.takeIf { it > 0 && it < durationA }
+
+    fun isPastB(positionMs: Long) = tailStartMs?.let { positionMs >= it } == true
+
+    fun picksAt(positionMs: Long) = if (isPastB(positionMs)) {
+        primary.copy(mixed = true, pastB = true)
+    } else requested
+
+    fun select(picks: EditionPicks) = copy(requested = picks, primary = picks.primaryOnly(primary))
 }
 
 /**
@@ -113,8 +135,8 @@ internal class EditionTrackSelector(context: Context, factory: ExoTrackSelection
                         }
                     }
                 }
-                // A silent movie can still be combined with the other movie's audio.
-                if (!playable || !requested.mixed) return
+                // A silent movie can borrow B's audio only while B still has samples.
+                if (!requested.mixed || (!playable && !requested.pastB)) return
                 for (r in renderers) {
                     val groups = mappedTrackInfo.getTrackGroups(r)
                     for (g in 0 until groups.length) {

@@ -89,6 +89,7 @@ class EditionControlsTest {
 
     @Test fun pickerAllowsCorrectionBeforeSubmittingAndPreservesTheWholeMediaLink() {
         openPicker()
+        ui.onNodeWithText("Different lengths are OK", substring = true).assertIsDisplayed()
         val input = ui.onNodeWithTag("edition_url")
         val submit = ui.onNodeWithText("Combine")
         input.performTextReplacement("not a link")
@@ -103,6 +104,25 @@ class EditionControlsTest {
         submit.performClick()
         assertEquals(movie, attached.single().uri)
         assertEquals(StreamFormat.M3U8, attached.single().format)
+    }
+
+    @Test fun sheetShowsTheEndOfBAndHowToRestoreItWithoutDetaching() {
+        val state = androidx.compose.runtime.mutableStateOf(EditionMixState(titleB = "Ocean", tailStartMs = 90_000L))
+        var removed = false
+        ui.setContent {
+            CineStreamTheme {
+                AudioQualitySheetContent(
+                    audioTracks = emptyList(), videoTracks = emptyList(), videoHeight = 720,
+                    editionMix = state.value, onMixEditions = { removed = true },
+                    onSelectAudioTrack = {}, onSelectVideoTrack = {}, onOpenMoreSettings = {}, onDismiss = {}
+                )
+            }
+        }
+        ui.onNodeWithText("B ends at 01:30", substring = true).assertIsDisplayed()
+        ui.runOnIdle { state.value = state.value.copy(pastB = true) }
+        ui.onNodeWithText("B ended. Rewind to use B again.").assertIsDisplayed()
+        ui.onNodeWithText("Remove B").performClick()
+        assertTrue(removed)
     }
 
     @Test @Config(qualifiers = "w960dp-h540dp-land")

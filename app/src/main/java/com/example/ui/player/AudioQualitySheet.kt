@@ -63,6 +63,7 @@ import com.example.R
 import com.example.model.TrackOption
 import com.example.player.AudioDelayMath
 import com.example.player.EditionMixState
+import com.example.ui.components.formatDuration
 import com.example.ui.components.tvFocusHighlight
 import com.example.ui.components.tvSheetScrollBoundary
 import com.example.ui.theme.CinemaAmber
@@ -114,7 +115,7 @@ fun AudioQualitySheet(
 
     // After adding B, return the remote to the selected audio rather than leaving it
     // on the footer button, which has just changed from Mix editions to Remove B.
-    LaunchedEffect(editionMix.titleB, editionMix.loading, audioTracks.isEmpty()) {
+    LaunchedEffect(editionMix.titleB, editionMix.loading, editionMix.pastB, audioTracks.isEmpty()) {
         if (editionMix.loading || audioTracks.isEmpty()) return@LaunchedEffect
         delay(100L)
         runCatching { firstFocusRequester.requestFocus() }
@@ -277,6 +278,8 @@ internal fun AudioQualitySheetContent(
         val editionStatus = when {
             editionMix.error != null -> editionMix.error
             editionMix.loading -> "Checking edition B…"
+            editionMix.pastB -> "B ended. Rewind to use B again."
+            editionMix.tailStartMs != null -> "B ends at ${formatDuration(editionMix.tailStartMs)} · ${editionMix.titleB}"
             editionMix.titleB != null -> "B · ${editionMix.titleB}"
             else -> null
         }

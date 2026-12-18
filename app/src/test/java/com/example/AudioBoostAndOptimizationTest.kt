@@ -1,5 +1,6 @@
 package com.example
 
+import android.net.Uri
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
@@ -7,11 +8,14 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import com.example.player.AudioBoostMath
+import com.example.player.StreamingPrefetchEntry
 import com.example.ui.player.TracksSheet
 import com.example.ui.player.VerticalVolumeBoostHud
 import com.example.ui.player.VolumeBoostDialog
 import com.example.ui.theme.CineStreamTheme
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -577,6 +581,35 @@ class AudioBoostAndOptimizationTest {
             .performClick()
         composeRule.waitForIdle()
         assertEquals(com.example.player.NetworkTransportMode.HTTP2_TCP, selectedMode)
+    }
+
+    @Test
+    fun completedHlsSegmentCannotBeClaimedThroughAStaleInFlightReference() {
+        val uri = Uri.parse("https://cdn.example.com/video/segment10.ts")
+        val bytes = ByteArray(2 * 188) { (it % 251).toByte() }
+        fun completed() = StreamingPrefetchEntry(uri.toString()).apply {
+            markStarted()
+            setHeaders(uri, emptyMap(), bytes.size.toLong())
+            appendChunk(bytes.copyOfRange(0, 188), 188)
+            appendChunk(bytes.copyOfRange(188, bytes.size), 188)
+            markCompleted()
+        }
+
+        // The reader missed the RAM cache and retained a reference before the worker
+        // moved the bytes. It must retry rather than open a stream that immediately ends.
+        val workerFirst = completed()
+        val cached = checkNotNull(workerFirst.toCompletedSegment())
+        assertArrayEquals(bytes, cached.bytes)
+        assertNull("Moved chunks cannot be read as a live HLS hit", workerFirst.tryClaimAndAwaitHeaders())
+        assertNull("A segment can only be moved once", workerFirst.toCompletedSegment())
+
+        // If the reader won the same race instead, the worker must leave all bytes for it.
+        val readerFirst = completed()
+        assertEquals(bytes.size.toLong(), readerFirst.tryClaimAndAwaitHeaders()?.contentLength)
+        assertNull(readerFirst.toCompletedSegment())
+        val out = ByteArray(bytes.size)
+        assertEquals(bytes.size, readerFirst.readNext(out, 0, out.size))
+        assertArrayEquals(bytes, out)
     }
 
     @Test

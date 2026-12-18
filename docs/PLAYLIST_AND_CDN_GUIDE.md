@@ -37,7 +37,9 @@ For **Mix editions**, list each edition as an ordinary movie with its own URL. G
 
 Play **Ocean — HD English**, open the audio and resolution sheet, choose **Mix editions** and select **Ocean — UHD multilingual** under **From your playlists**. A loaded JSON movie, collection film or direct M3U movie can be B. The picker deduplicates by URL, excludes A, and adds **Find a movie** for more than six choices. Live streams and YouTube entries cannot be mixed.
 
-The two sources must be the same cut. The player reads B's video qualities and audio tracks from B's media, using its own per-item headers. A remains the source for captions, separately attached audio, history and downloads. B is a temporary playback choice. If you only want an extra audio URL without a second video selector, use the external audio fields below.
+From 1.56 the two sources can have different lengths. Each must be seekable, on demand, single-period and have a known duration. A sets the movie's end. If B ends first, A continues; rewind before that point to restore the mix. Choose copies with matching scene timing for good sync. Different intros, deletions and speed changes can shift the dialogue.
+
+The player reads B's video qualities and audio tracks from B's media, using its own per-item headers. A remains the source for captions, separately attached audio, history and downloads. B is a temporary playback choice. If you only want an extra audio URL without a second video selector, use the external audio fields below.
 
 ## 2. Movie Collections / Franchises (`CollectionDetailSheet` — v1.36+)
 

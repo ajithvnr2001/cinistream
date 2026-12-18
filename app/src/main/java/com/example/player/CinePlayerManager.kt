@@ -28,6 +28,7 @@ import androidx.media3.exoplayer.DecoderReuseEvaluation
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.PlayerMessage
 import androidx.media3.exoplayer.Renderer
 import androidx.media3.exoplayer.SeekParameters
 import androidx.media3.exoplayer.analytics.AnalyticsListener
@@ -90,7 +91,9 @@ data class PlaybackProgressState(
 data class EditionMixState(
     val titleB: String? = null,
     val loading: Boolean = false,
-    val error: String? = null
+    val error: String? = null,
+    val tailStartMs: Long? = null,
+    val pastB: Boolean = false
 )
 
 data class PlayerPlaybackState(
@@ -771,16 +774,19 @@ class CinePlayerManager(context: Context) {
     private var pendingAutoSelectSubtitleId: String? = null
     private var pendingAutoSelectAudioId: String? = null
 
-    private data class EditionSession(
-        val secondary: EditionSource,
-        val durationA: Long,
-        val primary: EditionPicks
-    )
-
     @Volatile private var mix: EditionSession? = null
+    private val requestedEditionPicks get() = mix?.requested ?: trackSelector.picks
     private var sourceGeneration = 0L
+    private var editionBoundary: PlayerMessage? = null
     private val editionTimeout = Runnable {
         if (_state.value.editionMix.loading) removeEditionB(EditionCompatibility.UNAVAILABLE)
+    }
+
+    private fun resetEditionCallbacks() {
+        sourceGeneration++
+        mainHandler.removeCallbacks(editionTimeout)
+        editionBoundary?.cancel()
+        editionBoundary = null
     }
 
     // Live telemetry & Multi-CDN failover state
@@ -888,19 +894,33 @@ class CinePlayerManager(context: Context) {
             lastAutoPlay = playWhenReady
         }
 
+        override fun onPositionDiscontinuity(
+            oldPosition: Player.PositionInfo, newPosition: Player.PositionInfo, reason: Int
+        ) {
+            // A seek can jump right over a timed message, including when paused or replaying.
+            if (reason == Player.DISCONTINUITY_REASON_SEEK || reason == Player.DISCONTINUITY_REASON_SEEK_ADJUSTMENT) {
+                syncEditionBoundary(newPosition.positionMs)
+            }
+        }
+
         override fun onPlaybackStateChanged(playbackState: Int) {
             val nowElapsed = SystemClock.elapsedRealtime()
             when (playbackState) {
                 Player.STATE_READY -> {
                     if (mix != null && _state.value.editionMix.loading) {
                         mainHandler.removeCallbacks(editionTimeout)
-                        val s = _state.value
-                        if ((s.audioTracks + s.videoTracks).none { it.edition == Edition.B }) {
+                        // B's rows are intentionally hidden when attaching beyond its end.
+                        val hasB = currentTracks.groups.any {
+                            editionOf(it.mediaTrackGroup.id) == Edition.B && it.isSupported &&
+                                (it.type == C.TRACK_TYPE_VIDEO || it.type == C.TRACK_TYPE_AUDIO)
+                        }
+                        if (!hasB) {
                             removeEditionB("No supported video or audio in B. Returned to A.")
                             return
                         }
                         _state.update { it.copy(editionMix = it.editionMix.copy(loading = false)) }
                     }
+                    syncEditionBoundary(player.currentPosition)
                     if (rebufferStartedAtElapsedMs > 0L) {
                         totalRebufferMs += (nowElapsed - rebufferStartedAtElapsedMs).coerceAtLeast(0L)
                         rebufferStartedAtElapsedMs = 0L
@@ -938,6 +958,16 @@ class CinePlayerManager(context: Context) {
                         rebufferStartedAtElapsedMs = 0L
                     }
                     if (playbackState == Player.STATE_ENDED && hasReachedReadyOnce) {
+                        val session = mix
+                        val position = player.currentPosition
+                        if (session != null && position < session.durationA && session.isPastB(position) &&
+                            trackSelector.picks?.pastB == false
+                        ) {
+                            // If both renderers drained on B, resume A instead of triggering Up Next.
+                            syncEditionBoundary(position)
+                            player.seekTo(position)
+                            return
+                        }
                         onMediaEnded?.invoke()
                     }
                 }
@@ -1162,7 +1192,7 @@ class CinePlayerManager(context: Context) {
                     activeVideoDecoderName = ""
                     val group = currentTracks.groups.getOrNull(fallbackTrack.groupIndex)
                     if (group != null) {
-                        trackSelector.picks?.let { picks ->
+                        requestedEditionPicks?.let { picks ->
                             val fixed = EditionTrack.from(group.mediaTrackGroup, fallbackTrack.trackIndex, picks.mixed)
                             updateEditionPicks(picks.copy(videoEdition = fixed.edition, video = fixed), reselect = false)
                         }
@@ -1406,9 +1436,43 @@ class CinePlayerManager(context: Context) {
     }
 
     private fun updateEditionPicks(picks: EditionPicks, reselect: Boolean = true) {
-        // Remember the last choice on A independently for each track type, including Auto.
-        mix?.let { mix = it.copy(primary = picks.primaryOnly(it.primary)) }
-        trackSelector.updatePicks(picks, reselect)
+        val session = mix?.select(picks)
+        mix = session
+        trackSelector.updatePicks(session?.picksAt(player.currentPosition) ?: picks, reselect)
+    }
+
+    private fun onEditionDuration(generation: Long, durationB: Long) {
+        val session = mix ?: return
+        if (generation != sourceGeneration) return
+        val updated = session.copy(durationB = durationB)
+        mix = updated
+        val boundary = updated.tailStartMs
+        _state.update { it.copy(editionMix = it.editionMix.copy(tailStartMs = boundary)) }
+        editionBoundary?.cancel()
+        // Follow media time, not wall time: pause, buffering, speed changes and repeat crossings
+        // all work even while the player controls are hidden.
+        editionBoundary = boundary?.let { end ->
+            player.createMessage { _, _ ->
+                if (generation == sourceGeneration && mix?.tailStartMs == end) {
+                    syncEditionBoundary(player.currentPosition)
+                }
+            }.setLooper(player.applicationLooper).setPosition(end).setDeleteAfterDelivery(false).send()
+        }
+        syncEditionBoundary(player.currentPosition)
+    }
+
+    private fun syncEditionBoundary(positionMs: Long) {
+        val session = mix ?: return
+        val pastB = session.isPastB(positionMs)
+        if (pastB == _state.value.editionMix.pastB) return
+        val active = session.picksAt(positionMs)
+        if (trackSelector.picks?.videoEdition != active.videoEdition) resetEditionVideoState()
+        autoSyncEngine.resetTimelineAfterSeekOrOffsetChange()
+        videoFreezeWatchdog.markSeekOrTransition(SystemClock.elapsedRealtime(), resetConsecutiveBudget = true)
+        trackSelector.updatePicks(active)
+        _state.update { it.copy(editionMix = it.editionMix.copy(pastB = pastB)) }
+        // With A/A already selected, no renderer changes and no onTracksChanged is sent.
+        refreshTrackList(currentTracks)
     }
 
     fun attachEditionB(source: EditionSource) {
@@ -1416,11 +1480,12 @@ class CinePlayerManager(context: Context) {
         if (mix != null) return
         val duration = player.duration
         val error = EditionCompatibility.validate(source, primary)
+            ?: EditionCompatibility.timingError(
+                duration, player.isCurrentMediaItemSeekable, player.isCurrentMediaItemLive || player.isCurrentMediaItemDynamic
+            )
             ?: when {
                 source.uri in candidateUrls -> "Choose a different file or link for edition B."
-                player.currentTimeline.periodCount != 1 || player.isCurrentMediaItemDynamic ||
-                    player.isCurrentMediaItemLive || !player.isCurrentMediaItemSeekable || duration <= 0L ->
-                    EditionCompatibility.VOD_ONLY
+                player.currentTimeline.windowCount != 1 || player.currentTimeline.periodCount != 1 -> EditionCompatibility.VOD_ONLY
                 player.playbackState != Player.STATE_READY -> "Wait for the first movie to start."
                 else -> null
             }
@@ -1444,7 +1509,7 @@ class CinePlayerManager(context: Context) {
     fun removeEditionB(error: String? = null) {
         val session = mix ?: return
         mix = null
-        val restored = trackSelector.picks?.primaryOnly(session.primary) ?: session.primary.copy(mixed = false)
+        val restored = session.primary
         lastAutoSelectAudioId = restored.audio?.externalAudioId
         _state.update { it.copy(editionMix = EditionMixState(error = error)) }
         reprepareEditions(restored)
@@ -1479,8 +1544,7 @@ class CinePlayerManager(context: Context) {
     }
 
     fun clearEditionSession() {
-        sourceGeneration++
-        mainHandler.removeCallbacks(editionTimeout)
+        resetEditionCallbacks()
         mix = null
         trackSelector.updatePicks(null, reselect = false)
         _state.update { it.copy(editionMix = EditionMixState()) }
@@ -1504,7 +1568,7 @@ class CinePlayerManager(context: Context) {
             clearEditionSession()
         } else {
             val addedSubtitle = autoSelectSubtitleId != null && autoSelectSubtitleId != lastAutoSelectSubtitleId
-            trackSelector.picks?.let { picks ->
+            requestedEditionPicks?.let { picks ->
                 val audio = if (autoSelectAudioId != lastAutoSelectAudioId) null else picks.audio
                 updateEditionPicks(picks.copy(audio = audio, text = picks.text.takeUnless { addedSubtitle }), reselect = false)
                 if (addedSubtitle) {
@@ -2458,9 +2522,10 @@ class CinePlayerManager(context: Context) {
         externalAudios: List<ExternalAudioTrack> = lastLoadedExternalAudios,
         autoSelectAudioId: String? = lastAutoSelectAudioId
     ) {
-        val generation = ++sourceGeneration
-        mainHandler.removeCallbacks(editionTimeout)
+        resetEditionCallbacks()
+        val generation = sourceGeneration
         val session = mix
+        if (session != null) trackSelector.updatePicks(session.picksAt(startPositionMs), reselect = false)
         val picks = trackSelector.picks
         val keepTextOff = picks != null && C.TRACK_TYPE_TEXT in player.trackSelectionParameters.disabledTrackTypes
         pendingAutoSelectSubtitleId = autoSelectSubtitleId.takeIf { !keepTextOff && picks?.text == null }
@@ -2510,7 +2575,10 @@ class CinePlayerManager(context: Context) {
                 failedDecoderName = null,
                 isBuffering = true,
                 editionMix = session?.let { current ->
-                    EditionMixState(titleB = current.secondary.title, loading = true)
+                    EditionMixState(
+                        titleB = current.secondary.title, loading = true,
+                        tailStartMs = current.tailStartMs, pastB = current.isPastB(safeStart)
+                    )
                 } ?: it.editionMix,
                 subtitlesDisabled = keepTextOff,
                 currentPositionMs = safeStart,
@@ -2601,6 +2669,7 @@ class CinePlayerManager(context: Context) {
                 bandwidthMeter = bandwidthMeter,
                 audioDelayUs = { audioDelayUs.get() },
                 onFirstTrackPts = { type, pts -> autoSyncEngine.recordFirstTrackPts(type, pts) },
+                onDurationB = { duration -> mainHandler.post { onEditionDuration(generation, duration) } },
                 onInvalid = { reason ->
                     mainHandler.post {
                         if (generation == sourceGeneration && mix != null) removeEditionB(reason)
@@ -2731,6 +2800,7 @@ class CinePlayerManager(context: Context) {
      */
     fun syncPlaybackProgress() {
         val pos = player.currentPosition.coerceAtLeast(0L)
+        if (hasLoadedMedia()) syncEditionBoundary(pos)
         val buffered = player.bufferedPosition.coerceAtLeast(0L)
         val dur = player.duration.takeIf { it != C.TIME_UNSET && it > 0 } ?: 0L
         val isLive = player.isCurrentMediaItemLive
@@ -2960,8 +3030,7 @@ class CinePlayerManager(context: Context) {
      * and releases native audio DSP effects before navigating back to HomeScreen.
      */
     fun stopAndTrimBuffers() {
-        sourceGeneration++
-        mainHandler.removeCallbacks(editionTimeout)
+        resetEditionCallbacks()
         cancelDeferredPrepare()
         cancelPendingAudioDelayRealign()
         cancelPendingSurfaceRecovery()
@@ -3024,8 +3093,15 @@ class CinePlayerManager(context: Context) {
         autoSyncEngine.resetTimelineAfterSeekOrOffsetChange()
         lastObservedPosMs.set(clamped)
         lastObservedPosElapsedMs.set(nowElapsed)
-        player.setSeekParameters(SeekParameters.CLOSEST_SYNC)
+        val session = mix
+        if (session?.isPastB(effectiveSeekMs) == true) {
+            // Disable B before the seek. A short child must not dictate the seek position.
+            syncEditionBoundary(effectiveSeekMs)
+        }
+        val exact = session?.tailStartMs != null
+        if (exact) player.setSeekParameters(SeekParameters.EXACT)
         player.seekTo(effectiveSeekMs)
+        if (exact) player.setSeekParameters(SeekParameters.CLOSEST_SYNC)
         _progressState.update { it.copy(currentPositionMs = clamped) }
     }
 
@@ -3368,7 +3444,7 @@ class CinePlayerManager(context: Context) {
     fun selectSubtitleTrack(option: TrackOption) {
         val group = currentTracks.groups.getOrNull(option.groupIndex) ?: return
         if (group.type != C.TRACK_TYPE_TEXT || option.trackIndex !in 0 until group.length) return
-        trackSelector.picks?.let { picks ->
+        requestedEditionPicks?.let { picks ->
             val text = EditionTrack.from(group.mediaTrackGroup, option.trackIndex, picks.mixed)
             updateEditionPicks(picks.copy(text = text))
         }
@@ -3382,7 +3458,7 @@ class CinePlayerManager(context: Context) {
     }
 
     fun disableSubtitles() {
-        trackSelector.picks?.let { updateEditionPicks(it.copy(text = null), reselect = false) }
+        requestedEditionPicks?.let { updateEditionPicks(it.copy(text = null), reselect = false) }
         player.trackSelectionParameters = player.trackSelectionParameters
             .buildUpon()
             .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
@@ -3397,7 +3473,7 @@ class CinePlayerManager(context: Context) {
         if (option !in _state.value.audioTracks) return
         lastAutoSelectAudioId = option.externalAudioId
         pendingAutoSelectAudioId = null
-        trackSelector.picks?.let { picks ->
+        requestedEditionPicks?.let { picks ->
             val audio = EditionTrack.from(group.mediaTrackGroup, option.trackIndex, picks.mixed)
             updateEditionPicks(picks.copy(audio = audio))
             autoSyncEngine.resetTimelineAfterSeekOrOffsetChange()
@@ -3411,25 +3487,29 @@ class CinePlayerManager(context: Context) {
             .build()
     }
 
+    private fun resetEditionVideoState() {
+        lastVideoInputFormat = null
+        lastDecoderOutputColorTransfer = Format.NO_VALUE
+        lastDecoderOutputColorStandard = Format.NO_VALUE
+        lastDecoderOutputColorRange = Format.NO_VALUE
+        hwCodecToneMapIgnoredByDevice = false
+        triedFallbackVideoTrackIds.clear()
+    }
+
     fun selectVideoTrack(option: TrackOption?) {
         if (option != null && option !in _state.value.videoTracks) return
         val builder = player.trackSelectionParameters
             .buildUpon()
             .clearOverridesOfType(C.TRACK_TYPE_VIDEO)
-        val picks = trackSelector.picks
+        val picks = requestedEditionPicks
         if (picks != null) {
-            val source = option?.edition ?: picks.videoEdition
+            val source = option?.edition ?: trackSelector.picks?.videoEdition ?: picks.videoEdition
             val fixed = if (option == null || option.isAuto) null else {
                 val group = currentTracks.groups.getOrNull(option.groupIndex) ?: return
                 EditionTrack.from(group.mediaTrackGroup, option.trackIndex, picks.mixed)
             }
             if (source != picks.videoEdition) {
-                lastVideoInputFormat = null
-                lastDecoderOutputColorTransfer = Format.NO_VALUE
-                lastDecoderOutputColorStandard = Format.NO_VALUE
-                lastDecoderOutputColorRange = Format.NO_VALUE
-                hwCodecToneMapIgnoredByDevice = false
-                triedFallbackVideoTrackIds.clear()
+                resetEditionVideoState()
                 autoSyncEngine.resetTimelineAfterSeekOrOffsetChange()
             }
             updateEditionPicks(picks.copy(videoEdition = source, video = fixed))
@@ -3481,6 +3561,7 @@ class CinePlayerManager(context: Context) {
 
         tracks.groups.forEachIndexed { groupIdx, group ->
             val edition = mixed?.let { editionOf(group.mediaTrackGroup.id) }
+            if (mixed?.pastB == true && edition == Edition.B) return@forEachIndexed
             val prefix = if (edition == null) "" else "$edition · "
             for (trackIdx in 0 until group.length) {
                 if (!group.isTrackSupported(trackIdx)) continue

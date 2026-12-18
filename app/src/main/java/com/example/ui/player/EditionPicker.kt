@@ -188,7 +188,7 @@ internal fun EditionPickerContent(
         }
         item {
             Text(
-                "Choose the same cut for B. Then pick audio and video separately. Different edits may drift out of sync.",
+                "Different lengths are OK. A sets the timeline and continues if B ends first. Different edits may go out of sync.",
                 style = MaterialTheme.typography.bodyMedium
             )
         }

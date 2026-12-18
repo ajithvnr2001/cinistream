@@ -1,4 +1,4 @@
-# CineStream Architecture & Codebase Guide (v1.55)
+# CineStream Architecture & Codebase Guide (v1.56)
 
 CineStream uses a single Compose activity. The view model owns navigation, playlist state and the playback session. `CinePlayerManager` coordinates Media3, decoders and networking. The YouTube host uses the official iframe player instead of Media3. See [release instructions](RELEASE.md) for packages, signing and runtime checks.
 
@@ -144,9 +144,9 @@ User Taps Play (or JSON Playlist Item / Collection Movie / Series Episode with E
 
 `PlayerSheetsHost` opens `EditionPicker` from the audio and resolution sheet. The picker lists movies from the loaded catalogs, accepts a direct URL, or launches the system picker through `MainActivity`. The view model remembers the initiating session and its play/pause state while the file picker is open. TV uses `GetContent` for devices without a working `OpenDocument` picker.
 
-`CinePlayerManager` holds B in memory and exposes just its title, loading state and error to the UI. It prepares the combined source at the current position, with A as the first child. A keeps the timeline, history and captions. On removal, it restores the most recent audio and video choices on A independently. Same-session Resume and sidecar changes keep the mix. Loading another session clears it. A generation check discards late timeline failures from superseded loads.
+`CinePlayerManager` holds B in memory and exposes its title, loading state, error and any earlier end to the UI. It prepares the combined source at the current position, with A as the first child. A keeps the timeline, history and captions. `EditionSession` remembers the mix and the most recent choices on A for each track type. Beyond a shorter B it selects A, retaining the mix for a rewind. **Remove B** detaches the second source. Same-session Resume and sidecar changes keep the mix. Loading another session clears it. Generation checks discard late duration, boundary and failure callbacks from superseded loads.
 
-The two merges serve different purposes: optional A sidecars live inside A, while the outer merge distinguishes A from B. Both use `adjustPeriodTimeOffsets = true` and `clipDurations = false`. See [playback details](DECODER_AND_PLAYBACK_ENGINE.md#mix-editions) for validation and track selection.
+The two merges serve different purposes: optional A sidecars live inside A, while the outer merge distinguishes A from B. Both use `adjustPeriodTimeOffsets = true` and `clipDurations = false`. Only B has a clip ending at A's duration. See [playback details](DECODER_AND_PLAYBACK_ENGINE.md#mix-editions) for validation and track selection.
 
 ## 3. Complete Package & Module Inventory
 

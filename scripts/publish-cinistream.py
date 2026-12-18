@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Publish and check the two signed CineStream previews. See docs/PREVIEW_RELEASES.md."""
+"""Publish CineStream 1.56 and update the 1.54/1.55 download pages. See docs/PREVIEW_RELEASES.md."""
 
 import argparse
 import getpass
@@ -8,11 +8,14 @@ from http.client import HTTPException
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 import time
+from typing import NamedTuple
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 import warnings
@@ -22,19 +25,35 @@ PROJECT = 'ajithvnr2001/cinistream'
 WEB = 'https://github.com/' + PROJECT
 ORIGIN = WEB + '.git'
 HERE = Path(__file__).resolve().parent
-REPO = Path('/root/cinistream') if Path('/root/cinistream/.git').exists() else Path.cwd()
+REPO = None  # Private, temporary bare repository. Never modify the user's checkout.
 GH = shutil.which('gh') or str(Path.home() / '.local/bin/gh')
-# CI commit, annotated tag object, tested app commit and SHA-256 of the release manifest.
-VERSIONS = {
-    54: ('f781bef8ee7d59c6832638cb232eb62f5bd77bdc',
-         'e41b818bbc6b7185148fac5656e6b021b0e84978',
-         '9cb68ea6ba4f3f9579852c98680371f30eaf38b8',
-         '4a728a155bf667406e03ce491a530b688eef1fb62786fefd8004a33b724a903d'),
-    55: ('aeee34a2ca6821cb71de802479d8bc7eb9f143d0',
-         '5c77f066c4b770dea9b527f8c4078c5b7dae3468',
-         'e1d7f2ca7e68e1a27fb3f935e0992469ec448838',
-         '041b0e9164293deb5a5d8714d69c3504c5a5806567f8127b21f79d7b416898b2'),
+BASE = 'b96453bae38beb9ce23f688570a8f2e7797752f4'
+SUMS = 'SHA256SUMS.txt'
+PREVIEW56 = '8d47b2f07633ac9381b18abf123142e99defb4c7fc1fe3457f408185265ef4c7'
+SOURCE56 = 'cinistream-v56-source-docs.zip'
+OLD_BUNDLE = 'f28a81cfb08c7c4cc70b9d8629d680cf5f50e2cdaae79149dd1c76fa93555a20'
+OLD_SCRIPT = 'e0ff97607f085bf0040883e733bc686b8c20a7d0c0b0ee225f48f35bdbfa4eea'
+CI_HEADS = {54: 'f781bef8ee7d59c6832638cb232eb62f5bd77bdc', 55: 'aeee34a2ca6821cb71de802479d8bc7eb9f143d0'}
+
+
+class Target(NamedTuple):
+    head: str       # branch commit to push and check on Actions
+    tag: str        # annotated tag object (not the commit)
+    source: str     # tested app commit
+    manifest: str   # SHA-256 of SHA256SUMS.txt
+
+
+PREVIOUS = {
+    54: Target('aa25ff4974f1aa75829bd69697dfebd1be96300e',
+               'e41b818bbc6b7185148fac5656e6b021b0e84978',
+               '9cb68ea6ba4f3f9579852c98680371f30eaf38b8',
+               '4a728a155bf667406e03ce491a530b688eef1fb62786fefd8004a33b724a903d'),
+    55: Target('391ad5712afc477c78f1385bf13b300ec232deec',
+               '5c77f066c4b770dea9b527f8c4078c5b7dae3468',
+               'e1d7f2ca7e68e1a27fb3f935e0992469ec448838',
+               '041b0e9164293deb5a5d8714d69c3504c5a5806567f8127b21f79d7b416898b2'),
 }
+VERSIONS = (54, 55, 56)
 DELIVERY_FILES = {'.gitattributes', 'README.md', 'docs/PREVIEW_RELEASES.md', 'docs/RELEASE.md',
                   'scripts/publish-cinistream.py', 'scripts/test_publish_cinistream.py'}
 START = '<!-- cinistream-downloads -->'
@@ -60,8 +79,8 @@ def prompt_token():
     return value
 
 
-def output(*args):
-    return subprocess.check_output(args, cwd=REPO, text=True, encoding='utf-8').strip()
+def output(*args, cwd=None):
+    return subprocess.check_output(args, cwd=cwd or REPO, text=True, encoding='utf-8').strip()
 
 
 def api(path='', *args):
@@ -85,13 +104,31 @@ def download(n, name):
     return f'{WEB}/releases/download/v1.{n}/{name}'
 
 
-def manifest(n, raw):
-    checksum = VERSIONS[n][3]
+def read_targets(root):
+    # These IDs can only be recorded after the reviewed source has been tagged.
+    path = root / 'v1.56.json'
+    require(path.is_file() and not path.is_symlink(), 'Missing v1.56.json. Use the complete 1.56 kit or --assets.')
+    lock = json.loads(path.read_bytes())
+    lengths = {'commit': 40, 'tag': 40, 'manifest': 64}
+    require(isinstance(lock, dict) and set(lock) == set(lengths) and
+            all(isinstance(lock[k], str) and re.fullmatch('[0-9a-f]{%d}' % size, lock[k])
+                for k, size in lengths.items()) and lock['commit'] != lock['tag'], 'Invalid v1.56.json.')
+    return {**PREVIOUS, 56: Target(lock['commit'], lock['tag'], lock['commit'], lock['manifest'])}
+
+
+def manifest(n, raw, checksum):
     require(hashlib.sha256(raw).hexdigest() == checksum, f'v1.{n} manifest differs')
-    files = {name: sha for sha, name in
-             (line.split('  ', 1) for line in raw.decode('utf-8').splitlines())}
-    require(apk_name(n) in files and len(files) == 6, f'Incomplete v1.{n} manifest')
-    files['SHA256SUMS.txt'] = checksum
+    expected = {apk_name(n), f'cinistream-v{n}-unsigned.apk', f'QA-v{n}.zip', f'RELEASE-v{n}.md',
+                f'cinistream-v{n}.bundle', f'cinistream-v{n}.patch'}
+    if n == 56:
+        expected.add(SOURCE56)
+    rows = raw.decode('utf-8').splitlines()
+    files = {name: sha for sha, _, name in (line.partition('  ') for line in rows)}
+    require(len(rows) == len(expected) and set(files) == expected and
+            all(re.fullmatch('[0-9a-f]{64}', sha) for sha in files.values()), f'Unexpected v1.{n} assets.')
+    if n == 56:
+        require(files[apk_name(n)] == PREVIEW56, 'The 1.56 signed Preview differs from the tested APK.')
+    files[SUMS] = checksum
     return files
 
 
@@ -99,95 +136,170 @@ def parse_refs(rows):
     return {ref: sha for sha, ref in (line.split() for line in rows.splitlines())}
 
 
-def validate(root):
-    require(output('git', 'remote', 'get-url', '--push', '--all', 'origin') == ORIGIN,
-            'Expected the CineStream HTTPS origin. Use --repo to select your checkout.')
-    # The kit freezes the exact documentation/publisher commits. The APKs are from the tags.
-    bundle = root / 'cinistream-github.bundle'
-    require(bundle.is_file(), 'Missing cinistream-github.bundle. Use --assets for the release kit.')
-    output('git', 'bundle', 'verify', str(bundle))
-    refs = parse_refs(output('git', 'bundle', 'list-heads', str(bundle)))
-    allowed = {f'refs/{kind}/v1.{n}' for n in VERSIONS for kind in ('heads/release', 'tags')}
-    require(set(refs) == allowed, 'Expected exactly two release branches and two tags in the kit.')
-    for ref, sha in refs.items():
-        require(output('git', 'rev-parse', '--verify', ref) == sha, f'Import the kit ref: {ref}')
+def refs(targets):
+    return {ref: sha for n, t in targets.items() for ref, sha in (
+        (f'refs/heads/release/v1.{n}', t.head), (f'refs/tags/v1.{n}', t.tag))}
 
+
+def validate_files(root, targets):
+    bundle = root / 'cinistream-github.bundle'
+    require(bundle.is_file() and not bundle.is_symlink() and digest(bundle) == OLD_BUNDLE,
+            'Missing or changed cinistream-github.bundle. Use the complete kit.')
     assets = {}
-    for n, (ci, tag, source, _) in VERSIONS.items():
-        version = f'v1.{n}'
-        head = refs['refs/heads/release/' + version]
-        require(refs['refs/tags/' + version] == tag and
-                output('git', 'rev-parse', tag + '^{commit}') == source, 'Unexpected tag: ' + version)
-        require(output('git', 'diff', '--name-only', source, ci) == '.github/workflows/android.yml',
-                'Expected the tested CI change for ' + version)
-        parents = [ci] if n == 54 else [ci, refs['refs/heads/release/v1.54']]
-        require(output('git', 'show', '-s', '--format=%P', head).split() == parents,
-                'Unexpected release history: ' + version)
-        changed = output('git', 'diff', '--no-renames', '--name-only', ci, head).splitlines()
-        require(set(changed) == DELIVERY_FILES, 'Unexpected release changes: ' + version)
-        require(output('git', 'show', head + ':scripts/publish-cinistream.py') ==
-                Path(__file__).read_text(encoding='utf-8').strip(), 'Publisher differs from ' + version)
+    for n, target in targets.items():
         folder = root / f'cinistream-v{n}'
-        files = manifest(n, (folder / 'SHA256SUMS.txt').read_bytes())
+        require(folder.is_dir() and not folder.is_symlink(), f'Missing or invalid folder: {folder}')
+        require((folder / SUMS).is_file() and not (folder / SUMS).is_symlink(),
+                f'Missing or invalid manifest: {folder / SUMS}')
+        files = manifest(n, (folder / SUMS).read_bytes(), target.manifest)
         for name, checksum in files.items():
             path = folder / name
             require(path.is_file() and not path.is_symlink() and digest(path) == checksum,
                     f'Missing file or checksum mismatch: {path}')
         assets[n] = files
-    print('Verified both branches, both annotated tags and all 14 release files.', flush=True)
-    return refs, assets
+    return assets
 
 
-def push(refs):
-    helper = '!' + shlex.quote(GH) + ' auth git-credential'
-    subprocess.run(['git', '-c', 'credential.helper=', '-c', 'credential.helper=' + helper,
-                    'push', '--atomic', 'origin', *(f'{sha}:{ref}' for ref, sha in refs.items())],
-                   cwd=REPO, check=True)
-    actual = parse_refs(output('git', 'ls-remote', '--refs', ORIGIN, *refs))
-    require(actual == refs, 'GitHub did not return the expected branch and tag objects.')
-    print('Verified both branches and annotated tags on GitHub.', flush=True)
+def import_bundle(path, expected):
+    output('git', 'bundle', 'verify', str(path))
+    require(parse_refs(output('git', 'bundle', 'list-heads', str(path))) == expected,
+            'Unexpected release objects in ' + path.name)
+    output('git', 'fetch', '--quiet', '--atomic', '--no-tags', str(path), *(f'{r}:{r}' for r in expected))
 
 
-def verify_ci(n, head):
+def prepare(root, checkout, targets):
+    # Work only in the temporary bare repository. A main-only clone is enough.
+    require((checkout / '.git').exists(), 'Use --repo with a full CineStream checkout containing main.')
+    require(output('git', 'remote', 'get-url', '--push', '--all', 'origin', cwd=checkout) == ORIGIN,
+            'Expected the CineStream HTTPS origin. Check --repo.')
+    require(output('git', 'rev-parse', '--is-shallow-repository', cwd=checkout) == 'false' and
+            output('git', 'branch', '--list', 'main', '--format=%(refname)', cwd=checkout) == 'refs/heads/main',
+            'Use a non-shallow checkout with a local main branch. See docs/PREVIEW_RELEASES.md.')
+    expected = refs(targets)
+    local = parse_refs(output('git', 'for-each-ref', '--format=%(objectname) %(refname)', *expected, cwd=checkout))
+    for ref, sha in local.items():
+        require(expected.get(ref) == sha, f'Local ref differs: {ref}. Use a clean main-only clone.')
+    output('git', 'clone', '--quiet', '--bare', '--shared', '--no-tags', '--single-branch', '--branch', 'main',
+           str(checkout), '.')
+    output('git', 'merge-base', '--is-ancestor', BASE, 'refs/heads/main')
+    output('git', 'remote', 'set-url', 'origin', ORIGIN)
+    require(output('git', 'remote', 'get-url', '--push', '--all', 'origin') == ORIGIN,
+            'Unexpected Git push destination.')
+    import_bundle(root / 'cinistream-github.bundle', refs(PREVIOUS))
+    import_bundle(root / 'cinistream-v56/cinistream-v56.bundle', refs({56: targets[56]}))
+    for ref, sha in expected.items():
+        require(output('git', 'rev-parse', '--verify', ref) == sha, 'Unexpected kit ref: ' + ref)
+    for n, target in targets.items():
+        version = f'v1.{n}'
+        require(output('git', 'cat-file', '-t', target.tag) == 'tag' and
+                output('git', 'rev-parse', target.tag + '^{commit}') == target.source,
+                'Unexpected annotated tag: ' + version)
+        parents = output('git', 'show', '-s', '--format=%P', target.head).split()
+        script = subprocess.check_output(['git', 'show', target.head + ':scripts/publish-cinistream.py'], cwd=REPO)
+        if n == 56:
+            require(parents == [PREVIOUS[55].head] and
+                    not output('git', 'diff', '--name-only', parents[0], target.head, '--', '.github'),
+                    'Unexpected 1.56 parent or workflow.')
+            require(script == Path(__file__).read_bytes(), 'Use publish-cinistream.py from the 1.56 kit.')
+        else:
+            ci = CI_HEADS[n]
+            require(output('git', 'diff', '--name-only', target.source, ci) == '.github/workflows/android.yml',
+                    'Expected the tested CI change for ' + version)
+            require(parents == ([ci] if n == 54 else [ci, PREVIOUS[54].head]), 'Unexpected history: ' + version)
+            changed = output('git', 'diff', '--no-renames', '--name-only', ci, target.head).splitlines()
+            require(set(changed) == DELIVERY_FILES and hashlib.sha256(script).hexdigest() == OLD_SCRIPT,
+                    'Unexpected delivery files: ' + version)
+    print('Verified 3 branches, 3 annotated tags and all 22 release files. 1.56:', targets[56].head, flush=True)
+
+
+def remote_refs(expected):
+    return parse_refs(output('git', '-c', 'credential.helper=', 'ls-remote', '--refs', ORIGIN, *expected))
+
+
+def confirm_refs(expected):
+    require(remote_refs(expected) == expected, 'Remote release refs changed. Review before continuing.')
+
+
+def push(expected):
+    current = remote_refs(expected)
+    for ref, sha in expected.items():
+        n = int(ref[-2:])
+        # Only the two reviewed fast-forwards and creation of the new refs are allowed.
+        allowed = {sha}
+        if n == 56:
+            allowed.add(None)
+        elif ref.startswith('refs/heads/'):
+            allowed.add(CI_HEADS[n])
+        require(current.get(ref) in allowed, 'Unexpected or missing remote ref: ' + ref)
+    if current != expected:
+        print('Pushing the reviewed release branches and tags atomically…', flush=True)
+        helper = '!' + shlex.quote(GH) + ' auth git-credential'
+        subprocess.run(['git', '-c', 'credential.helper=', '-c', 'credential.helper=' + helper,
+                        'push', '--atomic', '--no-follow-tags', 'origin',
+                        *(f'{sha}:{ref}' for ref, sha in expected.items())], cwd=REPO, check=True)
+        confirm_refs(expected)
+    print('Verified all 3 remote branches and annotated tags.', flush=True)
+
+
+def android_run(get, n, head):
+    runs = get(f'actions/runs?head_sha={head}&event=push&per_page=30')['workflow_runs']
+    return next((r for r in runs if r['head_branch'] == f'release/v1.{n}' and r['head_sha'] == head
+                 and r['event'] == 'push' and r['path'] == '.github/workflows/android.yml'), None)
+
+
+def verify_ci(targets):
     deadline = time.monotonic() + 50 * 60
-    run_url = None
+    seen = {}
+    print('Waiting for three Android verification push runs (up to 50 minutes)…', flush=True)
     while time.monotonic() < deadline:
-        runs = api(f'actions/runs?head_sha={head}&event=push&per_page=30')['workflow_runs']
-        current = next((r for r in runs if r['head_branch'] == f'release/v1.{n}' and
-                        r['head_sha'] == head and r['path'] == '.github/workflows/android.yml'), None)
-        if current:
-            if current['html_url'] != run_url:
-                run_url = current['html_url']
-                print(f'Android verification 1.{n}: {run_url}', flush=True)
-            if current['status'] == 'completed':
-                require(current['conclusion'] == 'success', 'Android verification failed: ' + run_url)
-                return
+        pending = []
+        for n, target in targets.items():
+            run = android_run(api, n, target.head)
+            if run and run['html_url'] != seen.get(n):
+                seen[n] = run['html_url']
+                print(f'Android verification 1.{n}:', seen[n], flush=True)
+            if not run or run['status'] != 'completed':
+                pending.append(f'1.{n}')
+            else:
+                require(run['conclusion'] == 'success', 'Android verification failed: ' + run['html_url'])
+        if not pending:
+            return
         time.sleep(15)
-    raise SystemExit(f'No completed Android verification for 1.{n}. Run again after CI finishes.')
+    raise SystemExit('Android verification still pending: ' + ', '.join(pending) + '. Rerun after CI finishes.')
 
 
 def release_notes(n, head, files, existing):
     tag = f'v1.{n}'
-    if existing is None:
-        existing = output('git', 'show', f'{tag}:docs/RELEASE-{tag}.md')
-        existing = existing.replace('](RELEASE.md)', f']({WEB}/blob/{head}/docs/RELEASE.md)')
-    body = existing.replace('\r\n', '\n').strip()
-    if START in body or END in body:
+    body = (existing or '').replace('\r\n', '\n').strip()
+    if (n == 56 and body) or START in body or END in body:
         require(body.count(START) == body.count(END) == 1 and body.index(START) < body.index(END),
                 'Inspect the existing download section for ' + tag)
-        body = (body.split(START)[0] + body.split(END)[1]).strip()
+        body = (body.split(START)[0].rstrip() + '\n\n' + body.split(END)[1].lstrip()).strip()
     name = apk_name(n)
-    other, = set(VERSIONS) - {n}
+    others = ' · '.join(f'[1.{v} Preview APK]({download(v, apk_name(v))})' for v in reversed(VERSIONS) if v != n)
+    # Keep older source links pinned to their branch commits, but send maintainers
+    # to the guide for this publisher, not the obsolete two-release write command.
+    guide = f'{head}/docs/RELEASE-v1.56.md' if n == 56 else 'v1.56/docs/PREVIEW_RELEASES.md'
+    source = download(56, SOURCE56) if n == 56 else f'{WEB}/archive/{head}.zip'
+    feature = {54: 'Playback, recovery and Android TV fixes.',
+               55: 'Mix video and audio from two editions of nearly equal length.',
+               56: 'Mix either picture with any supported soundtrack, even for different running times. '
+                   'Start the full movie as A. If B ends first, A continues. Rewind to restore the mix.\n\n'
+                   'All 96 phone and TV emulator combinations passed. In two paused HLS checks on the phone, '
+                   'the still preview advanced seven frames less than expected. The playback clock and resumed '
+                   'tracks were correct. See the report below for the measurements.'}[n]
     return f'''{START}
 ## [Download CineStream 1.{n} Preview APK]({download(n, name)})
 
-Signed for Android phones and Android TV (Android 7+). Install **{name}**.
-1.55 upgrades the matching 1.54 Preview. Both install separately from the original app.
-The unsigned APK is for maintainers and needs signing.
+{feature}
 
-**[Also download 1.{other} Preview APK]({download(other, apk_name(other))})** · [All checksums]({download(n, 'SHA256SUMS.txt')}) · [Playback evidence]({download(n, f'QA-v{n}.zip')})
+Install **{name}** on Android 7+ phones and Android TV. Newer Previews update earlier matching Previews and install beside the original app. The unsigned build is for maintainers.
 
-[Installation, testing and publishing guide]({WEB}/blob/{head}/docs/PREVIEW_RELEASES.md) · [Complete source and docs (ZIP)]({WEB}/archive/{head}.zip) · [Tested app source]({WEB}/tree/{tag})
+Other releases: {others}
+
+[All checksums]({download(n, SUMS)}) · [Playback evidence]({download(n, f'QA-v{n}.zip')}) · [Report]({download(n, f'RELEASE-v{n}.md')})
+
+[Installation, testing and publishing guide]({WEB}/blob/{guide}) · [Complete source and docs (ZIP)]({source}) · [Tested app source]({WEB}/tree/{tag})
 
 APK SHA-256: `{files[name]}`
 {END}
@@ -212,43 +324,101 @@ def missing_assets(n, release, files, folder=None):
     return missing
 
 
-def stage(n, head, files, folder, releases):
-    tag = f'v1.{n}'
-    matches = [r for r in releases if r['tag_name'] == tag]
-    require(len(matches) <= 1, 'Multiple releases found for ' + tag)
-    release = matches[0] if matches else None
-    notes = release_notes(n, head, files, release.get('body') if release else None)
+def inspect_release(n, head, files, folder, release):
+    if n in PREVIOUS:
+        require(release and not release['draft'], f'Expected the existing public v1.{n} prerelease.')
     if not release:
-        release = api('releases', '-X', 'POST', '-f', 'tag_name=' + tag,
-                      '-f', f'name=CineStream 1.{n} Preview', '-f', 'body=' + notes,
-                      '-F', 'draft=true', '-F', 'prerelease=true')
+        return {}
+    if release['draft']:
+        require(release.get('target_commitish') in (head, 'release/v1.56') and not release.get('immutable'),
+                'Review the existing 1.56 draft target.')
+    if n == 56:
+        require(START in (release.get('body') or ''), 'Review the existing 1.56 release description.')
+    release_notes(n, head, files, release.get('body'))  # Reject ambiguous managed sections before writing.
     missing = missing_assets(n, release, files, folder)
+    require(not missing or release['draft'], f'Incomplete public release v1.{n}. Inspect the missing assets.')
+    return missing
+
+
+def inventory(root, targets, assets):
+    releases = []
+    page = 1
+    while True:
+        batch = api(f'releases?per_page=100&page={page}')
+        releases.extend(batch)
+        if len(batch) < 100:
+            break
+        page += 1
+    result = {}
+    for n, target in targets.items():
+        matches = [r for r in releases if r['tag_name'] == f'v1.{n}']
+        require(len(matches) <= 1, f'Multiple releases found for v1.{n}. Inspect drafts.')
+        result[n] = matches[0] if matches else None
+        inspect_release(n, target.head, assets[n], root / f'cinistream-v{n}', result[n])
+    return result
+
+
+def stage56(head, files, folder, release):
+    if not release:
+        release = api('releases', '-X', 'POST', '-f', 'tag_name=v1.56', '-f', 'target_commitish=' + head,
+                      '-f', 'name=CineStream 1.56 Preview', '-f', 'body=' + release_notes(56, head, files, None),
+                      '-F', 'draft=true', '-F', 'prerelease=true')
+        require(release['draft'], 'Expected a new 1.56 draft.')
+    missing = inspect_release(56, head, files, folder, release)
     if missing:
-        require(not release.get('immutable'), f'Cannot add files to immutable release {tag}')
-        labels = {apk_name(n): ' (signed, install on Android)',
-                  f'cinistream-v{n}-unsigned.apk': ' (maintainers, requires signing)'}
+        labels = {apk_name(56): ' (signed, install on Android)',
+                  'cinistream-v56-unsigned.apk': ' (maintainers, requires signing)'}
+        for name, checksum in missing.items():
+            require(digest(folder / name) == checksum, 'Changed since preflight: ' + name)
         uploads = [str(folder / name) + ('#' + name + labels[name] if name in labels else '')
                    for name in missing]
-        subprocess.run([GH, 'release', 'upload', tag, '--repo', PROJECT, *uploads], cwd=REPO, check=True)
-        release = api('releases/' + str(release['id']))
-        require(not missing_assets(n, release, files, folder), 'Incomplete upload for ' + tag)
-    return release, notes
+        print('Uploading to the 1.56 draft:', ', '.join(missing), flush=True)
+        subprocess.run([GH, 'release', 'upload', 'v1.56', '--repo', PROJECT, *uploads], cwd=REPO, check=True)
+    return release
 
 
-def publish(n, files, release, notes):
+def check_public(n, head, files, live):
+    require(not live['draft'] and not missing_assets(n, live, files), f'Incomplete public v1.{n}')
+    body = (live.get('body') or '').replace('\r\n', '\n').strip()
+    require(body == release_notes(n, head, files, body), f'Missing or changed public links for v1.{n}')
+
+
+def publish(n, head, files, folder, expected, release_id):
     tag = f'v1.{n}'
+    path = 'releases/' + str(release_id)
+    # Read back uploads, and retain any editorial changes made during CI or upload.
+    release = api(path)
+    require(release['id'] == release_id and not inspect_release(n, head, files, folder, release),
+            'Incomplete upload or release changed: ' + tag)
+    notes = release_notes(n, head, files, release.get('body'))
     changed = (release.get('body') or '').replace('\r\n', '\n').strip() != notes
     if release['draft'] or changed:
+        confirm_refs(expected)
         fields = ['-f', 'body=' + notes] if changed else []
         if release['draft']:
             fields.extend(['-F', 'draft=false', '-F', 'prerelease=true'])
-        api('releases/' + str(release['id']), '-X', 'PATCH', *fields)
+        api(path, '-X', 'PATCH', *fields)
     live = api('releases/tags/' + tag)
-    require(live['id'] == release['id'] and not live['draft'] and not missing_assets(n, live, files),
-            'Incomplete release: ' + tag)
-    require(all(download(v, apk_name(v)) in (live.get('body') or '') for v in VERSIONS),
-            'Missing APK link in ' + tag)
+    require(live['id'] == release_id, 'Release ID changed: ' + tag)
+    check_public(n, head, files, live)
     print('Published and verified:', live['html_url'], flush=True)
+
+
+def sync(root, targets, assets):
+    project = api()
+    require(project.get('full_name') == PROJECT and project.get('permissions', {}).get('push'),
+            'GitHub write access is required for ' + PROJECT)
+    print('Checking existing GitHub prereleases and uploads…', flush=True)
+    inventory(root, targets, assets)  # Check all existing assets and notes before the Git push.
+    expected = refs(targets)
+    push(expected)
+    verify_ci(targets)
+    confirm_refs(expected)
+    releases = inventory(root, targets, assets)
+    releases[56] = stage56(targets[56].head, assets[56], root / 'cinistream-v56', releases[56])
+    # Make the new download available before linking it from the older release pages.
+    for n in reversed(VERSIONS):
+        publish(n, targets[n].head, assets[n], root / f'cinistream-v{n}', expected, releases[n]['id'])
 
 
 def public_bytes(url, limit):
@@ -265,12 +435,26 @@ def public_bytes(url, limit):
     return data
 
 
-def verify_downloads():
-    for n in VERSIONS:
-        endpoint = f'https://api.github.com/repos/{PROJECT}/releases/tags/v1.{n}'
-        live = json.loads(public_bytes(endpoint, 1024 * 1024))
-        files = manifest(n, public_bytes(download(n, 'SHA256SUMS.txt'), 4096))
-        require(not live['draft'] and not missing_assets(n, live, files), f'Incomplete public v1.{n}')
+def verify_downloads(targets):
+    def get(path):
+        return json.loads(public_bytes(f'https://api.github.com/repos/{PROJECT}/{path}', 4 * 1024 * 1024))
+
+    print('Verifying the three public releases and downloading the signed APKs anonymously…', flush=True)
+    for n in reversed(VERSIONS):
+        target = targets[n]
+        for ref, sha in refs({n: target}).items():
+            obj = get('git/ref/' + ref.removeprefix('refs/'))['object']
+            kind = 'tag' if ref.startswith('refs/tags/') else 'commit'
+            require(obj['sha'] == sha and obj['type'] == kind, 'Unexpected public ref: ' + ref)
+        tagged = get('git/tags/' + target.tag)['object']
+        require(tagged['type'] == 'commit' and tagged['sha'] == target.source, f'Unexpected v1.{n} tag target.')
+        run = android_run(get, n, target.head)
+        require(run and run['status'] == 'completed' and run['conclusion'] == 'success',
+                f'Expected a successful 1.{n} Android push run.')
+        print('Verified public refs and Android verification:', run['html_url'], flush=True)
+        live = get(f'releases/tags/v1.{n}')
+        files = manifest(n, public_bytes(download(n, SUMS), 4096), target.manifest)
+        check_public(n, target.head, files, live)
         name = apk_name(n)
         size = next(a['size'] for a in live['assets'] if a['name'] == name)
         url = download(n, name)
@@ -278,42 +462,47 @@ def verify_downloads():
         require(len(data) == size and hashlib.sha256(data).hexdigest() == files[name],
                 f'Public APK checksum mismatch: {name}')
         print(f'Verified public APK ({size:,} bytes): {url}', flush=True)
+    print('Verified all 3 public Preview APKs and 22 GitHub asset digests.', flush=True)
 
 
 def main():
     global REPO
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, epilog='Without a mode flag, publish using existing gh authorization.')
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--check', action='store_true', help='verify local inputs only, offline')
-    mode.add_argument('--verify', action='store_true', help='check public assets and download both APKs anonymously')
-    mode.add_argument('--prompt', action='store_true', help='publish using a hidden fine-grained token prompt')
+    mode.add_argument('--verify', action='store_true', help='check public refs, CI, assets and all three APKs anonymously')
+    mode.add_argument('--prompt', action='store_true', help='publish with a single hidden fine-grained token prompt')
     parser.add_argument('--assets', type=Path, default=HERE, help='release kit folder (default: beside this script)')
-    parser.add_argument('--repo', type=Path, default=REPO, help='local Git checkout')
+    parser.add_argument('--repo', type=Path, help='local CineStream checkout with main (no release ref import needed)')
     args = parser.parse_args()
-    if args.verify:
-        verify_downloads()
-        return
-    REPO = args.repo.resolve()
     root = args.assets.resolve()
-    refs, assets = validate(root)
-    if args.check:
-        return
-    require(Path(GH).is_file(), 'Install the GitHub CLI (gh) first.')
-    os.environ.update(GH_HOST='github.com', GH_PROMPT_DISABLED='1', GIT_TERMINAL_PROMPT='0')
-    os.environ.pop('GH_DEBUG', None)
-    if args.prompt:
-        os.environ['GH_TOKEN'] = prompt_token()
-    require(api().get('permissions', {}).get('push'), 'GitHub write access is required.')
-    push(refs)
-    heads = {n: refs[f'refs/heads/release/v1.{n}'] for n in VERSIONS}
-    for n, head in heads.items():
-        verify_ci(n, head)
-    releases = api('releases?per_page=100')
-    staged = {n: stage(n, head, assets[n], root / f'cinistream-v{n}', releases)
-              for n, head in heads.items()}
-    for n in VERSIONS:
-        publish(n, assets[n], *staged[n])
-    verify_downloads()
+    targets = read_targets(root)
+    if args.verify:
+        return verify_downloads(targets)
+    assets = validate_files(root, targets)
+    candidates = (root / 'checkout', Path('/root/cinistream'), Path.cwd())
+    checkout = args.repo or next((p for p in candidates if (p / '.git').exists()), Path.cwd())
+    require(not any(os.environ.get(k) for k in ('GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR')),
+            'Use a normal shell outside a Git hook.')
+    os.environ.update(GH_HOST='github.com', GH_PROMPT_DISABLED='1', GIT_TERMINAL_PROMPT='0',
+                      GIT_NO_REPLACE_OBJECTS='1', GIT_NO_LAZY_FETCH='1')
+    for key in list(os.environ):
+        if key.startswith('GIT_TRACE') or key in ('GH_DEBUG', 'GIT_CURL_VERBOSE'):
+            del os.environ[key]
+    with TemporaryDirectory(prefix='cinistream-publish-') as temp:
+        REPO = Path(temp)
+        prepare(root, checkout.resolve(), targets)
+        if args.check:
+            return
+        require(Path(GH).is_file(), 'Install the GitHub CLI (gh) first.')
+        if args.prompt:
+            os.environ['GH_TOKEN'] = prompt_token()
+        try:
+            sync(root, targets, assets)
+        finally:
+            if args.prompt:
+                os.environ.pop('GH_TOKEN', None)
+    verify_downloads(targets)
 
 
 if __name__ == '__main__':
@@ -321,5 +510,7 @@ if __name__ == '__main__':
         main()
     except subprocess.CalledProcessError as exc:
         raise SystemExit(exc.returncode)
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, ValueError, KeyError) as exc:
         raise SystemExit(str(exc))
+    except KeyboardInterrupt:
+        raise SystemExit('Interrupted. Inspect GitHub and rerun with the same verified kit.') from None

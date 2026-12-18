@@ -441,6 +441,7 @@ class StreamingPrefetchEntry(val url: String) {
 
     private var headersReady: Boolean = false
     private var completed: Boolean = false
+    private var movedToCache: Boolean = false
     private var failed: Boolean = false
     private var failureReason: IOException? = null
     private var totalBytesWritten: Int = 0
@@ -521,7 +522,7 @@ class StreamingPrefetchEntry(val url: String) {
     fun tryClaimAndAwaitHeaders(headersTimeoutMs: Long = 2_500L): HeaderInfo? {
         val deadline = System.currentTimeMillis() + headersTimeoutMs
         synchronized(lock) {
-            if (claimedByConsumer || cancelled || failed || !started) return null
+            if (claimedByConsumer || movedToCache || cancelled || failed || !started) return null
             claimedByConsumer = true
             while (!headersReady && !cancelled && !failed) {
                 val remaining = deadline - System.currentTimeMillis()
@@ -659,7 +660,7 @@ class StreamingPrefetchEntry(val url: String) {
      */
     fun toCompletedSegment(): ParallelHlsPrefetchManager.PrefetchedSegment? {
         synchronized(lock) {
-            if (!completed || failed || cancelled || claimedByConsumer) return null
+            if (!completed || failed || cancelled || claimedByConsumer || movedToCache) return null
             val merged = ByteArray(totalBytesWritten)
             var pos = 0
             for (c in chunks) {
@@ -668,6 +669,10 @@ class StreamingPrefetchEntry(val url: String) {
                     pos += c.size
                 }
             }
+            // A reader can still hold this in-flight entry after its initial RAM lookup.
+            // Transfer ownership under the same lock as the live claim, or it could get
+            // valid headers followed by immediate EOF and skip a whole HLS segment.
+            movedToCache = true
             chunks.clear()
             return ParallelHlsPrefetchManager.PrefetchedSegment(
                 bytes = merged,
@@ -870,6 +875,17 @@ class ParallelHlsPrefetchManager(
         }
     }
 
+    private fun takeCachedSegment(url: String): PrefetchAcquireResult.CompletedHit? {
+        val cached = synchronized(cacheLock) {
+            completedCache.remove(url)?.also {
+                completedCacheBytes = (completedCacheBytes - it.bytes.size).coerceAtLeast(0L)
+            }
+        } ?: return null
+        lastAccessWasMiss = false
+        cacheHits.incrementAndGet()
+        return PrefetchAcquireResult.CompletedHit(cached)
+    }
+
     /**
      * Attempts to satisfy [url] from:
      * 1. Completed RAM cache (0 ms, consume-once), OR
@@ -882,16 +898,7 @@ class ParallelHlsPrefetchManager(
         if (!enabled) return PrefetchAcquireResult.Miss
 
         // 1. Instant completed RAM hit (consume-once)
-        val cached = synchronized(cacheLock) {
-            completedCache.remove(url)?.also {
-                completedCacheBytes = (completedCacheBytes - it.bytes.size).coerceAtLeast(0L)
-            }
-        }
-        if (cached != null) {
-            lastAccessWasMiss = false
-            cacheHits.incrementAndGet()
-            return PrefetchAcquireResult.CompletedHit(cached)
-        }
+        takeCachedSegment(url)?.let { return it }
 
         // 2. Live streaming handoff for an actively-downloading in-flight segment
         val entry = inFlight[url]
@@ -910,6 +917,8 @@ class ParallelHlsPrefetchManager(
             }
         }
 
+        // The worker may have completed and removed the entry between the two lookups.
+        takeCachedSegment(url)?.let { return it }
         lastAccessWasMiss = true
         cacheMisses.incrementAndGet()
         return PrefetchAcquireResult.Miss

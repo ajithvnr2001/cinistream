@@ -11,7 +11,6 @@ import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.exoplayer.ExoPlayer
-import androidx.media3.exoplayer.source.MergingMediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.exoplayer.source.SilenceMediaSource
 import androidx.media3.exoplayer.source.SingleSampleMediaSource
@@ -26,6 +25,7 @@ import androidx.media3.extractor.text.DefaultSubtitleParserFactory
 import androidx.media3.extractor.text.SubtitleExtractor
 import androidx.test.core.app.ApplicationProvider
 import com.example.player.SubtitleMediaSourceBuilder
+import com.example.player.mergeEditionTimelines
 import com.example.player.mergePlaybackSidecars
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -38,17 +38,24 @@ import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import java.io.File
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 
 @UnstableApi
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [36])
 class HlsSubtitleTranscodingTest {
 
-    @Test fun reselectingLastCueRestoresCaptionAndPreservesTheMovieTail() = checkReselection(false)
+    @Test fun reselectingLastCueRestoresCaptionAndPreservesTheMovieTail() = checkReselection(null)
 
-    @Test fun reselectingLastCueAlsoWorksInsideAnEditionMerge() = checkReselection(true)
+    @Test fun reselectingLastCueAlsoWorksInsideAnEditionMerge() = checkReselection(125_000L)
 
-    private fun checkReselection(mixed: Boolean) {
+    @Test fun canRewindAndReselectCaptionsAcrossShorterEditionEnd() = checkReselection(32_000L)
+
+    @Test fun attachingAfterBEndsStillAllowsTracksToBeReselectedAndRewound() = checkReselection(10_000L)
+
+    @Test fun longerEditionReportsItsRealDurationWithoutChangingAsTimeline() = checkReselection(250_000L)
+
+    private fun checkReselection(durationB: Long?) {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val file = File.createTempFile("captions", ".srt", context.cacheDir)
         val player = ExoPlayer.Builder(context).build()
@@ -76,7 +83,11 @@ class HlsSubtitleTranscodingTest {
                 SilenceMediaSource(125_000_000), emptyList(), listOf(config),
                 DefaultDataSource.Factory(context), DefaultLoadErrorHandlingPolicy()
             )
-            val source = if (mixed) MergingMediaSource(true, false, movie, SilenceMediaSource(125_000_000)) else movie
+            val durationSeen = AtomicLong()
+            val source = if (durationB == null) movie else mergeEditionTimelines(
+                movie, SilenceMediaSource(durationB * 1_000L), 125_000L,
+                onDurationB = durationSeen::set, onInvalid = { error(it) }
+            )
             player.setMediaSource(source, 25_000L)
             player.prepare()
             await("initial caption") { player.playbackState == Player.STATE_READY && caption() == "Caption from A" }
@@ -86,9 +97,18 @@ class HlsSubtitleTranscodingTest {
             await("restored caption") { caption() == "Caption from A" }
             assertEquals(25_000L, player.currentPosition)
             assertEquals(125_000L, player.duration)
+            if (durationB != null) assertEquals(durationB, durationSeen.get())
             player.seekTo(80_000L)
             await("beyond final cue") { player.playbackState == Player.STATE_READY && caption() == null }
             assertEquals(80_000L, player.currentPosition)
+            disableText(true)
+            await("disabled in tail") { !player.currentTracks.isTypeSelected(C.TRACK_TYPE_TEXT) }
+            disableText(false)
+            await("restored in tail") { player.currentTracks.isTypeSelected(C.TRACK_TYPE_TEXT) }
+            player.seekTo(5_000L)
+            await("rewound") { player.playbackState == Player.STATE_READY && caption() == "Caption from A" }
+            assertEquals(5_000L, player.currentPosition)
+            assertFalse(player.playWhenReady)
         } finally {
             player.release()
             file.delete()

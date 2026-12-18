@@ -18,3 +18,7 @@ local.properties
 *.keystore
 *.jks
 *.idsig
+
+# Personal catalog exports and raw lab material stay on the device that created them.
+/my-private-playlist*.json
+/public/assets/aistudio/

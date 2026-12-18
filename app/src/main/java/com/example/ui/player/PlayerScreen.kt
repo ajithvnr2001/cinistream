@@ -27,6 +27,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -125,6 +126,8 @@ fun PlayerScreen(
     jsonPlaylists: List<LoadedJsonPlaylist> = emptyList(),
     selectedJsonPlaylistId: String? = null,
     activeJsonItemId: String? = null,
+    catalogBrowser: CatalogBrowserState = remember(selectedJsonPlaylistId) { CatalogBrowserState() },
+    externalBrowserOpen: Boolean = false,
     activeSeries: JsonPlaylistItem? = null,
     activeEpisodeId: String? = null,
     hasNextEpisode: Boolean = false,
@@ -261,42 +264,7 @@ fun PlayerScreen(
     onToastShown: () -> Unit
 ) {
     val isYouTubeSession = session?.isYouTube == true && !session.youtubeVideoId.isNullOrBlank()
-    val youtubeController = remember { YouTubePlayerController() }
-    var showYouTubeLink by remember(session?.sessionGeneration) { mutableStateOf(false) }
-    val effectivePlaybackState = if (isYouTubeSession && youtubePlaybackState != null) {
-        youtubePlaybackState
-    } else {
-        playbackState
-    }
-    val effectiveProgressFlow = if (isYouTubeSession) youtubeProgressStateFlow else progressStateFlow
-    val effectiveTogglePlayPause: () -> Unit = if (isYouTubeSession) {
-        { youtubeController.togglePlayPause() }
-    } else {
-        onTogglePlayPause
-    }
-    val effectiveSeekTo: (Long) -> Unit = if (isYouTubeSession) {
-        { pos -> youtubeController.seekTo(pos) }
-    } else {
-        onSeekTo
-    }
-    val effectiveSeekBy: (Long) -> Unit = if (isYouTubeSession) {
-        { delta -> youtubeController.seekBy(delta) }
-    } else {
-        onSeekBy
-    }
-    val effectiveSetSpeed: (Float) -> Unit = if (isYouTubeSession) {
-        { speed -> youtubeController.setPlaybackRate(speed) }
-    } else {
-        onSetSpeed
-    }
-    val effectiveSetVolumePercent: (Int) -> Unit = if (isYouTubeSession) {
-        { pct ->
-            youtubeController.setVolumePercent(pct)
-            onSetVolumePercent(pct)
-        }
-    } else {
-        onSetVolumePercent
-    }
+    val youtubeController = remember(session?.sessionGeneration) { YouTubePlayerController() }
     val context = LocalContext.current
     val activity = remember(context) { context.findActivity() }
     val view = LocalView.current
@@ -413,7 +381,7 @@ fun PlayerScreen(
         onBack()
     }
 
-    BackHandler {
+    BackHandler(enabled = !isYouTubeSession) {
         if (showSubtitlePositionPanel) {
             runCatching { focusManager.clearFocus(force = true) }
             showSubtitlePositionPanel = false
@@ -430,7 +398,7 @@ fun PlayerScreen(
             showBrightnessPanel = false
             returnFocusTarget = brightnessButtonFocusRequester
             interactionNonce++
-        } else if ((isTv || lastInputWasKey) && controlsVisible && effectivePlaybackState.errorMessage == null && !isLocked) {
+        } else if ((isTv || lastInputWasKey) && controlsVisible && playbackState.errorMessage == null && !isLocked) {
             hideControlsSafely()
         } else {
             handleExit()
@@ -442,7 +410,8 @@ fun PlayerScreen(
         controlsVisible,
         focusSeekBarOnReveal,
         isLocked,
-        effectivePlaybackState.errorMessage,
+        playbackState.errorMessage,
+        isYouTubeSession,
         showSubtitleSheet,
         showAudioQualitySheet,
         showTracksSheet,
@@ -455,9 +424,10 @@ fun PlayerScreen(
         showResizePanel,
         showSubtitlePositionPanel
     ) {
+        if (isYouTubeSession) return@LaunchedEffect
         val noModalOpen = !showSubtitleSheet && !showAudioQualitySheet && !showTracksSheet && !showM3uSheet &&
             !showJsonSheet && !showSeriesSheet && !showSpeedMenu && !showVolumeBoostDialog &&
-            !showBrightnessPanel && !showResizePanel && !showSubtitlePositionPanel && effectivePlaybackState.errorMessage == null
+            !showBrightnessPanel && !showResizePanel && !showSubtitlePositionPanel && playbackState.errorMessage == null
         if (noModalOpen) {
             if (controlsVisible && !isLocked && (isTv || lastInputWasKey)) {
                 delay(60L)
@@ -478,9 +448,9 @@ fun PlayerScreen(
         }
     }
 
-    LaunchedEffect(toastMessage) {
+    LaunchedEffect(toastMessage, isYouTubeSession) {
         if (!toastMessage.isNullOrBlank()) {
-            snackbarHostState.showSnackbar(toastMessage)
+            if (!isYouTubeSession) snackbarHostState.showSnackbar(toastMessage)
             onToastShown()
         }
     }
@@ -538,7 +508,8 @@ fun PlayerScreen(
     }
     LaunchedEffect(
         controlsVisible,
-        effectivePlaybackState.isPlaying,
+        playbackState.isPlaying,
+        isYouTubeSession,
         isScrubbing,
         showSubtitleSheet,
         showAudioQualitySheet,
@@ -553,7 +524,7 @@ fun PlayerScreen(
         showSubtitlePositionPanel,
         interactionNonce
     ) {
-        val canAutoHide = controlsVisible && effectivePlaybackState.isPlaying && !isScrubbing &&
+        val canAutoHide = !isYouTubeSession && controlsVisible && playbackState.isPlaying && !isScrubbing &&
             !showSubtitleSheet && !showAudioQualitySheet && !showTracksSheet && !showM3uSheet && !showJsonSheet &&
             !showSeriesSheet && !showSpeedMenu && !showVolumeBoostDialog && !showBrightnessPanel &&
             !showResizePanel && !showSubtitlePositionPanel
@@ -610,12 +581,12 @@ fun PlayerScreen(
         }
     }
 
-    LaunchedEffect(controlsVisible, activity, isInPipMode) {
+    LaunchedEffect(controlsVisible, activity, isInPipMode, isYouTubeSession) {
         val window = activity?.window ?: return@LaunchedEffect
         val controller = WindowCompat.getInsetsController(window, view)
         controller.systemBarsBehavior =
             WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-        if (controlsVisible && !isInPipMode) {
+        if (controlsVisible && !isInPipMode && !isYouTubeSession) {
             controller.show(WindowInsetsCompat.Type.systemBars())
         } else {
             controller.hide(WindowInsetsCompat.Type.systemBars())
@@ -623,11 +594,11 @@ fun PlayerScreen(
     }
 
     // Pause playback on ON_STOP unless Picture-in-Picture or Background Audio is active
-    DisposableEffect(lifecycleOwner, isYouTubeSession) {
+    DisposableEffect(lifecycleOwner, isYouTubeSession, youtubeController) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_STOP -> {
-                    if (!latestIsInPip.value && !latestBgAudio.value) {
+                    if (!latestIsInPip.value && (isYouTubeSession || !latestBgAudio.value)) {
                         if (isYouTubeSession) {
                             youtubeController.pause()
                         }
@@ -660,7 +631,7 @@ fun PlayerScreen(
     val hasActiveSubtitles = activeSubtitle != null || secondarySubtitleState.activeTrack != null
     // A longer B can be clipped in the middle of a cue. Its clearing sample will
     // never arrive. Hide the final text at End, keeping the selection for replay.
-    val atMovieEnd = effectivePlaybackState.playbackState == Player.STATE_ENDED
+    val atMovieEnd = playbackState.playbackState == Player.STATE_ENDED
 
     val isSoftwareDecoder = DecoderFallbackHelper.isSoftwareCodecName(playbackState.activeVideoDecoderName) ||
         playbackState.effectiveDecoderMode == VideoDecoderMode.SOFTWARE
@@ -768,13 +739,31 @@ fun PlayerScreen(
         }
     }
 
-    Box(
+    if (isYouTubeSession && session != null && !session.youtubeVideoId.isNullOrBlank()) {
+        // A new generation gets its own WebView, focus and quality state, even on same-video Retry.
+        key(session.sessionGeneration, session.youtubeVideoId) {
+            YouTubePlayback(
+                session = session, videoId = session.youtubeVideoId, controller = youtubeController,
+                progress = youtubeProgressStateFlow, error = youtubePlaybackState?.errorMessage,
+                series = activeSeries, hasNext = hasNextEpisode, isTv = isTv, isInPip = isInPipMode,
+                browsing = showJsonSheet || showSeriesSheet || externalBrowserOpen,
+                seekStepSeconds = latestSeekIntervalSec.value, isFavorited = isFavorited, onFavorite = onToggleFavorite,
+                onOpenQueue = { showSeriesSheet = true },
+                onOpenCatalog = if (jsonPlaylistItems.isNotEmpty() || jsonPlaylists.isNotEmpty()) {
+                    { showJsonSheet = true }
+                } else null,
+                onPrevious = onPlayPreviousEpisode, onNext = onPlayNextEpisode,
+                onRetry = { onRetryFormat(session.format) }, onExit = handleExit,
+                onUpdate = onYouTubePlaybackUpdate, onEnded = onYouTubePlaybackEnded, onError = onYouTubePlaybackError
+            )
+        }
+    } else Box(
         modifier = Modifier
             .fillMaxSize()
             .background(Color.Black)
             .onPreviewKeyEvent { keyEvent ->
                 if (keyEvent.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
-                if (effectivePlaybackState.errorMessage != null || showSubtitleSheet ||
+                if (playbackState.errorMessage != null || showSubtitleSheet ||
                     showAudioQualitySheet || showTracksSheet || showM3uSheet || showJsonSheet ||
                     showSeriesSheet || showSpeedMenu || showVolumeBoostDialog || showBrightnessPanel ||
                     showResizePanel || showSubtitlePositionPanel
@@ -786,29 +775,29 @@ fun PlayerScreen(
 
                 when (keyEvent.key) {
                     Key.MediaPlayPause, Key.Spacebar -> {
-                        effectiveTogglePlayPause()
+                        onTogglePlayPause()
                         controlsVisible = true
                         true
                     }
                     Key.MediaPlay -> {
-                        if (!effectivePlaybackState.isPlaying) effectiveTogglePlayPause()
+                        if (!playbackState.isPlaying) onTogglePlayPause()
                         controlsVisible = true
                         true
                     }
                     Key.MediaPause -> {
-                        if (effectivePlaybackState.isPlaying) effectiveTogglePlayPause()
+                        if (playbackState.isPlaying) onTogglePlayPause()
                         controlsVisible = true
                         true
                     }
                     Key.MediaRewind, Key.MediaSkipBackward -> {
                         val sec = latestSeekIntervalSec.value
-                        effectiveSeekBy(-sec * 1_000L)
+                        onSeekBy(-sec * 1_000L)
                         triggerSeekFeedback(-sec)
                         true
                     }
                     Key.MediaFastForward, Key.MediaSkipForward -> {
                         val sec = latestSeekIntervalSec.value
-                        effectiveSeekBy(sec * 1_000L)
+                        onSeekBy(sec * 1_000L)
                         triggerSeekFeedback(sec)
                         true
                     }
@@ -832,7 +821,7 @@ fun PlayerScreen(
                     Key.DirectionLeft -> {
                         if (!controlsVisible && !isLocked) {
                             val sec = latestSeekIntervalSec.value
-                            effectiveSeekBy(-sec * 1_000L)
+                            onSeekBy(-sec * 1_000L)
                             triggerSeekFeedback(-sec)
                             true
                         } else false
@@ -840,7 +829,7 @@ fun PlayerScreen(
                     Key.DirectionRight -> {
                         if (!controlsVisible && !isLocked) {
                             val sec = latestSeekIntervalSec.value
-                            effectiveSeekBy(sec * 1_000L)
+                            onSeekBy(sec * 1_000L)
                             triggerSeekFeedback(sec)
                             true
                         } else false
@@ -873,29 +862,7 @@ fun PlayerScreen(
                 .testTag("player_root_focus_sink")
         )
 
-        if (isYouTubeSession && session != null && !session.youtubeVideoId.isNullOrBlank()) {
-            // A failed iframe can keep showing a sign-in prompt and consuming D-pad events.
-            // Dispose it so only the recovery card remains and Retry creates a new player.
-            if (effectivePlaybackState.errorMessage == null) {
-                YouTubePlayerSurfaceHost(
-                    videoId = session.youtubeVideoId,
-                    title = session.title,
-                    channelOrArtist = session.channelOrArtist,
-                    posterUrl = session.posterUrl,
-                    isYouTubeMusic = session.isYouTubeMusic,
-                    startPositionMs = session.startPositionMs,
-                    sessionGeneration = session.sessionGeneration,
-                    controller = youtubeController,
-                    onPlaybackUpdate = onYouTubePlaybackUpdate,
-                    onPlaybackEnded = onYouTubePlaybackEnded,
-                    onPlaybackError = onYouTubePlaybackError,
-                    modifier = Modifier.fillMaxSize()
-                )
-            } else if (showYouTubeLink) {
-                YouTubeLinkDialog(session.youtubeVideoId) { showYouTubeLink = false }
-            }
-        } else {
-            PlayerVideoSurfaceHost(
+        PlayerVideoSurfaceHost(
                 player = player,
                 activePlayerViewHolder = activePlayerViewHolder,
                 surfaceResetToken = playbackState.surfaceResetToken,
@@ -943,13 +910,12 @@ fun PlayerScreen(
                 },
                 onVolumeHudPulse = { volumeHudNonce++ },
                 onInteraction = { interactionNonce++ }
-            )
-        }
+        )
 
         PlayerHudOverlays(
             player = player,
             session = session,
-            playbackState = effectivePlaybackState,
+            playbackState = playbackState,
             networkStatsFlow = networkStatsFlow,
             autoSyncStateFlow = autoSyncStateFlow,
             autoSyncEnabled = autoSyncEnabled,
@@ -985,12 +951,6 @@ fun PlayerScreen(
             onDismissUpNext = onDismissUpNext,
             onRetryFormat = onRetryFormat,
             onPlayOfflineDemo = onPlayOfflineDemo,
-            onOpenYouTube = {
-                val videoId = session?.youtubeVideoId.orEmpty()
-                if (com.example.player.YouTubeUrlParser.isValidVideoId(videoId)) {
-                    showYouTubeLink = !openYouTube(context, videoId)
-                }
-            },
             onRetryWithDecoderMode = onRetryWithDecoderMode,
             onSkipBadSegment = onSkipBadSegment,
             onHandleExit = handleExit,
@@ -1001,7 +961,7 @@ fun PlayerScreen(
 
         // Controls Overlay
         AnimatedVisibility(
-            visible = controlsVisible && !showResizePanel && !showSubtitlePositionPanel && !isInPipMode && effectivePlaybackState.errorMessage == null,
+            visible = controlsVisible && !showResizePanel && !showSubtitlePositionPanel && !isInPipMode && playbackState.errorMessage == null,
             enter = fadeIn(),
             exit = fadeOut(),
             modifier = Modifier.fillMaxSize()
@@ -1026,7 +986,7 @@ fun PlayerScreen(
                         statsForNerdsEnabled = statsForNerdsEnabled,
                         hasSeriesEpisodes = activeSeries != null,
                         isCollectionPlayback = activeSeries?.isCollection == true,
-                        episodeCodeBadge = session?.episodeCodeLabel,
+                        episodeCodeBadge = session?.visibleEpisodeBadge,
                         hasJsonPlaylist = jsonPlaylistItems.isNotEmpty() || jsonPlaylists.isNotEmpty(),
                         hasM3uPlaylist = m3uEntries.isNotEmpty(),
                         isTv = isTv,
@@ -1078,9 +1038,9 @@ fun PlayerScreen(
                         },
                         isFavorited = isFavorited,
                         onToggleFavorite = onToggleFavorite,
-                        canDownload = !isTv && session != null && !session.isLocalFile && !isYouTubeSession,
-                        activeDownload = if (isYouTubeSession) null else activeDownload,
-                        onDownloadStream = if (isYouTubeSession) null else onDownloadStream,
+                        canDownload = !isTv && session != null && !session.isLocalFile,
+                        activeDownload = activeDownload,
+                        onDownloadStream = onDownloadStream,
                         onOpenDownloads = onOpenDownloads,
                         sleepTimerBadge = sleepTimerState.compactBadge(),
                         hasM3uZapping = m3uEntries.size >= 2,
@@ -1133,25 +1093,25 @@ fun PlayerScreen(
                     }
 
                     NetflixCenterTransport(
-                        isPlaying = effectivePlaybackState.isPlaying,
-                        isBuffering = effectivePlaybackState.isBuffering,
+                        isPlaying = playbackState.isPlaying,
+                        isBuffering = playbackState.isBuffering,
                         isTv = isTv,
                         seekIntervalSeconds = latestSeekIntervalSec.value,
                         playlistNav = playlistNav,
                         playPauseFocusRequester = playPauseFocusRequester,
                         onRewind = {
                             val sec = latestSeekIntervalSec.value
-                            effectiveSeekBy(-sec * 1_000L)
+                            onSeekBy(-sec * 1_000L)
                             triggerSeekFeedback(-sec)
                             interactionNonce++
                         },
                         onTogglePlayPause = {
-                            effectiveTogglePlayPause()
+                            onTogglePlayPause()
                             interactionNonce++
                         },
                         onForward = {
                             val sec = latestSeekIntervalSec.value
-                            effectiveSeekBy(sec * 1_000L)
+                            onSeekBy(sec * 1_000L)
                             triggerSeekFeedback(sec)
                             interactionNonce++
                         },
@@ -1167,9 +1127,9 @@ fun PlayerScreen(
                     )
 
                     PlayerBottomBar(
-                        progressStateFlow = effectiveProgressFlow,
-                        volumePercent = effectivePlaybackState.volumePercent,
-                        playbackSpeed = effectivePlaybackState.playbackSpeed,
+                        progressStateFlow = progressStateFlow,
+                        volumePercent = playbackState.volumePercent,
+                        playbackSpeed = playbackState.playbackSpeed,
                         aspectRatioMode = aspectRatioMode,
                         zoomScale = zoomScale,
                         hasNextEpisode = hasNextEpisode,
@@ -1203,7 +1163,7 @@ fun PlayerScreen(
                         },
                         onDismissSpeedMenu = { showSpeedMenu = false },
                         onSelectSpeed = { speed ->
-                            effectiveSetSpeed(speed)
+                            onSetSpeed(speed)
                             showSpeedMenu = false
                             interactionNonce++
                         },
@@ -1228,7 +1188,7 @@ fun PlayerScreen(
                             }
                             interactionNonce++
                         },
-                        onSeekCommit = effectiveSeekTo,
+                        onSeekCommit = onSeekTo,
                         onScrubbingStateChanged = { scrubbing -> isScrubbing = scrubbing },
                         onInteraction = { interactionNonce++ },
                         chapters = chapters,
@@ -1324,6 +1284,7 @@ fun PlayerScreen(
         epgState = epgState,
         favoriteMediaKeys = favoriteMediaKeys,
         jsonPlaylistLabel = jsonPlaylistLabel,
+        catalogBrowser = catalogBrowser,
         jsonPlaylistItems = jsonPlaylistItems,
         jsonPlaylists = jsonPlaylists,
         selectedJsonPlaylistId = selectedJsonPlaylistId,
@@ -1400,7 +1361,7 @@ fun PlayerScreen(
         onSelectVideoTrack = onSelectVideoTrack,
         onSelectAudioTrack = onSelectAudioTrack,
         editionActions = if (isYouTubeSession) null else editionActions,
-        onSetVolumePercent = effectiveSetVolumePercent,
+        onSetVolumePercent = onSetVolumePercent,
         onVolumeHudPulse = { volumeHudNonce++ },
         onLoadExternalAudioUrl = onLoadExternalAudioUrl,
         onRemoveExternalAudio = onRemoveExternalAudio,

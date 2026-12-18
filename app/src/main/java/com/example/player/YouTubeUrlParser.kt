@@ -250,10 +250,20 @@ object EpisodeSortEngine {
 
         val indexed = episodes.withIndex().toList()
         val sorted = when (sortOrder) {
+            EpisodeSortOrder.EPISODE_ASC, EpisodeSortOrder.EPISODE_DESC -> {
+                val direction = if (sortOrder == EpisodeSortOrder.EPISODE_ASC) 1 else -1
+                indexed.sortedWith(compareBy(
+                    { it.value.titledEpisode == null && it.value.isYouTube },
+                    { direction * it.value.seasonNumber },
+                    { direction * (it.value.titledEpisode ?: if (it.value.isYouTube) 0 else it.value.episodeNumber) },
+                    { it.value.playlistPosition ?: Int.MAX_VALUE },
+                    { it.index }
+                ))
+            }
             EpisodeSortOrder.ORIGINAL -> indexed.sortedWith(
                 compareBy<IndexedValue<SeriesEpisode>>(
-                    { it.value.playlistPosition ?: Int.MAX_VALUE },
                     { it.value.seasonNumber },
+                    { it.value.playlistPosition ?: Int.MAX_VALUE },
                     { it.value.episodeNumber },
                     { it.index }
                 )

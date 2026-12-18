@@ -88,6 +88,14 @@ enum class MediaContentType {
     COLLECTION
 }
 
+/** Optional v5 discovery metadata. Descriptive only: never used for track selection. */
+data class CatalogLabels(
+    val genres: List<String> = emptyList(),
+    val languages: List<String> = emptyList(),
+    val tags: List<String> = emptyList(),
+    val qualities: List<String> = emptyList()
+)
+
 data class SeriesEpisode(
     val id: String,
     val seasonNumber: Int,
@@ -110,17 +118,26 @@ data class SeriesEpisode(
     val playlistPosition: Int? = null,
     val isAvailable: Boolean = true,
     val unavailableReason: String? = null,
-    val isYouTubeMusic: Boolean = false
+    val isYouTubeMusic: Boolean = false,
+    val labels: CatalogLabels = CatalogLabels()
 ) {
     val isYouTube: Boolean
         get() = !youtubeVideoId.isNullOrBlank() || format.isYouTubeFormat
 
+    // YouTube's position is the order in the source playlist, NOT an episode number.
+    val titledEpisode: Int? = if (isYouTube) episodeInTitle(title) else null
+
     val codeLabel: String
-        get() = if (isYouTube && playlistPosition != null) {
-            "#${playlistPosition + 1}"
-        } else {
-            "S${seasonNumber} E${episodeNumber}"
+        get() = when {
+            !isYouTube -> "S${seasonNumber} E${episodeNumber}"
+            titledEpisode != null -> "Ep $titledEpisode"
+            playlistPosition != null -> "List ${playlistPosition + 1}"
+            isYouTubeMusic -> "Track $episodeNumber"
+            else -> "Video $episodeNumber"
         }
+
+    fun playbackTitle(seriesTitle: String): String =
+        if (isYouTube) title else "$seriesTitle · $codeLabel — $title"
 }
 
 data class SeriesSeason(
@@ -149,7 +166,8 @@ data class CollectionMovie(
     val description: String? = null,
     val subtitleUrl: String? = null,
     val subtitleLabel: String? = null,
-    val externalAudios: List<PlaylistAudioSpec> = emptyList()
+    val externalAudios: List<PlaylistAudioSpec> = emptyList(),
+    val labels: CatalogLabels = CatalogLabels()
 )
 
 data class JsonPlaylistItem(
@@ -181,7 +199,9 @@ data class JsonPlaylistItem(
     val sortOrder: EpisodeSortOrder = EpisodeSortOrder.ORIGINAL,
     val isRemotePlaylistLoading: Boolean = false,
     val remotePlaylistError: String? = null,
-    val remotePlaylistNote: String? = null
+    val remotePlaylistNote: String? = null,
+    val labels: CatalogLabels = CatalogLabels(),
+    val durationLabel: String? = null
 ) {
     val isYouTube: Boolean
         get() = format.isYouTubeFormat ||

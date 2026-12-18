@@ -1,3 +1,4 @@
 # Source archives contain the buildable project, not historical APKs or lab captures.
 /cinistream-v5[123].apk export-ignore
 /public/assets/aistudio export-ignore
+/public/assets/aistudio/** -diff

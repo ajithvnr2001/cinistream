@@ -49,18 +49,24 @@ object ContinueWatchingHelper {
             .toList()
     }
 
-    /**
-     * Builds a lookup map of `episodeId` (and `sourceUri` fallback) -> watched progress fraction
-     * (`0f..1f`) so Series Detail sheets can display inline progress bars and watched badges.
-     */
-    fun buildEpisodeProgressMap(history: List<MediaHistoryEntity>): Map<String, Float> {
+    // IDs such as "pilot" are local to a series. Length-prefix the series to avoid collisions
+    // even when both identifiers contain separators. Legacy callers use bare episode IDs.
+    fun progressKey(seriesId: String?, episodeId: String): String =
+        if (seriesId.isNullOrBlank()) episodeId else "${seriesId.length}:$seriesId:$episodeId"
+
+    fun childProgress(progress: Map<String, Float>, seriesId: String?, childId: String, url: String): Float =
+        progress[progressKey(seriesId, childId)] ?: progress[url] ?: progress[childId] ?: 0f
+
+    /** Fractions by episode and exact source URL. Unscoped old records can still match by URL. */
+    fun buildEpisodeProgressMap(history: List<MediaHistoryEntity>, scopeBySeries: Boolean = false): Map<String, Float> {
         val map = HashMap<String, Float>(history.size * 2)
         for (item in history) {
             val frac = progressFraction(item.lastPositionMs, item.durationMs)
             if (frac <= 0f) continue
-            item.episodeId?.takeIf { it.isNotBlank() }?.let { epId ->
-                val prev = map[epId] ?: 0f
-                if (frac > prev) map[epId] = frac
+            item.episodeId?.takeIf { it.isNotBlank() && (!scopeBySeries || !item.seriesId.isNullOrBlank()) }?.let { epId ->
+                val key = progressKey(item.seriesId.takeIf { scopeBySeries }, epId)
+                val prev = map[key] ?: 0f
+                if (frac > prev) map[key] = frac
             }
             if (item.sourceUri.isNotBlank()) {
                 val prev = map[item.sourceUri] ?: 0f

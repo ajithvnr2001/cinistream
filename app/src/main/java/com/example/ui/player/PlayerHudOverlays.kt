@@ -115,7 +115,6 @@ internal fun BoxScope.PlayerHudOverlays(
     onDismissUpNext: () -> Unit,
     onRetryFormat: (StreamFormat) -> Unit,
     onPlayOfflineDemo: () -> Unit,
-    onOpenYouTube: () -> Unit,
     onRetryWithDecoderMode: (VideoDecoderMode) -> Unit,
     onSkipBadSegment: () -> Unit,
     onHandleExit: () -> Unit,
@@ -334,7 +333,6 @@ internal fun BoxScope.PlayerHudOverlays(
             },
             onForceHls = { onRetryFormat(StreamFormat.HLS) },
             alternativeAction = when {
-                session?.isYouTube == true -> "Open in YouTube" to onOpenYouTube
                 remoteSample -> "Play offline demo" to onPlayOfflineDemo
                 else -> null
             },

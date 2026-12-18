@@ -2,6 +2,7 @@ package com.example.player
 
 import android.content.Context
 import android.net.Uri
+import com.example.model.CatalogLabels
 import com.example.model.CollectionMovie
 import com.example.model.EpisodeSortOrder
 import com.example.model.JsonPlaylistItem
@@ -440,12 +441,14 @@ class JsonPlaylistParser(
             (defaultTypeHint == MediaContentType.COLLECTION &&
                 (hasCollectionMovies || obj.optJSONArray("items") != null || obj.optJSONArray("videos") != null))
 
+        // Older exporters flatten /playlist?list=… into type:movie. There is no single
+        // video to play in that case. A /watch?v=…&list=… still respects video-only.
         val isExplicitYouTubePlaylist = !resolvedPlaylistId.isNullOrBlank() && when {
+            resolvedVideoId == null -> true
             importMode == YouTubeImportMode.VIDEO_ONLY -> false
             importMode == YouTubeImportMode.PLAYLIST -> true
             rawContentType in setOf("youtube_video", "youtube_music_track", "video", "track", "movie") -> false
             rawContentType in setOf("youtube_playlist", "youtube_music_playlist", "playlist", "youtube_series", "series") -> true
-            parsedYtUrl?.isPlaylistOnly == true -> true
             parsedYtUrl?.isCombinedVideoAndPlaylist == true -> true
             else -> explicitPlaylistId != null && resolvedVideoId == null
         }
@@ -515,7 +518,8 @@ class JsonPlaylistParser(
                 mirrors = firstMovie.mirrors,
                 headers = itemHeaders,
                 collectionMovies = movies,
-                externalAudios = firstMovie.externalAudios
+                externalAudios = firstMovie.externalAudios,
+                labels = extractLabels(obj)
             )
         }
 
@@ -601,7 +605,8 @@ class JsonPlaylistParser(
                 channelOrArtist = channelOrArtist,
                 publishedAtIso = publishedAtIso,
                 publishedAtEpochMs = YouTubeUrlParser.parseIso8601ToEpochMs(publishedAtIso),
-                sortOrder = sortOrder
+                sortOrder = sortOrder,
+                labels = extractLabels(obj)
             )
         }
 
@@ -685,13 +690,15 @@ class JsonPlaylistParser(
             seasons = emptyList(),
             externalAudios = externalAudios,
             youtubeVideoId = resolvedVideoId,
-            youtubePlaylistId = if (importMode == YouTubeImportMode.VIDEO_ONLY) null else resolvedPlaylistId,
+            youtubePlaylistId = null,
             youtubeImportMode = importMode,
             isYouTubeMusic = isYtMusicFlag,
             channelOrArtist = channelOrArtist,
             publishedAtIso = publishedAtIso,
             publishedAtEpochMs = YouTubeUrlParser.parseIso8601ToEpochMs(publishedAtIso),
-            sortOrder = sortOrder
+            sortOrder = sortOrder,
+            labels = extractLabels(obj),
+            durationLabel = obj.optFirstString("duration", "runtime", "length")
         )
     }
 
@@ -914,7 +921,8 @@ class JsonPlaylistParser(
             playlistPosition = playlistPosition,
             isAvailable = isAvailable,
             unavailableReason = epObj.optFirstString("unavailableReason", "unavailable_reason"),
-            isYouTubeMusic = isYtMusic
+            isYouTubeMusic = isYtMusic,
+            labels = extractLabels(epObj)
         )
     }
 
@@ -1003,7 +1011,28 @@ class JsonPlaylistParser(
             description = movieObj.optFirstString("description", "plot", "overview", "synopsis", "summary"),
             subtitleUrl = subtitlePair?.first,
             subtitleLabel = subtitlePair?.second,
-            externalAudios = externalAudios
+            externalAudios = externalAudios,
+            labels = extractLabels(movieObj)
+        )
+    }
+
+    private fun extractLabels(obj: JSONObject): CatalogLabels {
+        fun strings(vararg keys: String): List<String> = buildList {
+            for (key in keys) {
+                when (val value = obj.opt(key)) {
+                    is String -> addAll(value.split(','))
+                    is JSONArray -> for (i in 0 until value.length()) {
+                        (value.opt(i) as? String)?.let { add(it) }
+                    }
+                }
+            }
+        }.map { it.trim() }.filter { it.isNotBlank() }.distinctBy { it.lowercase(Locale.ROOT) }
+
+        return CatalogLabels(
+            genres = strings("genres", "genre"),
+            languages = strings("languages", "language", "audioLanguages"),
+            tags = strings("tags", "tag"),
+            qualities = strings("qualities", "quality", "resolution")
         )
     }
 

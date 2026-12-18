@@ -4,6 +4,8 @@ import android.annotation.SuppressLint
 import android.graphics.Color as AndroidColor
 import android.os.Handler
 import android.os.Looper
+import android.view.KeyEvent
+import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
@@ -12,20 +14,9 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -34,28 +25,18 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.example.player.YouTubeUrlParser
-import com.example.ui.components.PosterImageThumbnail
-import com.example.ui.components.SubtitlePillBadge
-import com.example.ui.theme.CinemaAmber
-import com.example.ui.theme.ObsidianOutline
-import com.example.ui.theme.StreamCyan
 import java.net.URLEncoder
 import java.util.Locale
 
 /**
  * Imperative controller bridged to the active official YouTube IFrame Player inside WebView.
- * Lets PlayerScreen's existing transport buttons, seekbar, D-pad keys, and speed menu control
- * YouTube / YouTube Music playback identically to direct streams.
+ * The official player owns all on-video controls, including its list of available resolutions.
  */
 class YouTubePlayerController {
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -72,6 +53,25 @@ class YouTubePlayerController {
 
     internal fun attach(webView: WebView) {
         webViewRef = webView
+    }
+
+    /** Focus the iframe itself. No access to the cross-origin document or simulated settings clicks. */
+    internal fun focusControls() {
+        webViewRef?.let { view ->
+            view.requestFocus()
+            view.evaluateJavascript("document.getElementById('player')?.focus()", null)
+        }
+    }
+
+    /** A TV remote has no Tab key. Translate left/right only while exploring YouTube's menu. */
+    internal fun traverseControls(backward: Boolean) {
+        val view = webViewRef ?: return
+        if (!view.hasFocus()) focusControls()
+        val meta = if (backward) KeyEvent.META_SHIFT_ON else 0
+        val now = android.os.SystemClock.uptimeMillis()
+        val event = KeyEvent(now, now, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_TAB, 0, meta)
+        view.dispatchKeyEvent(event)
+        view.dispatchKeyEvent(KeyEvent.changeAction(event, KeyEvent.ACTION_UP))
     }
 
     internal fun detach(webView: WebView) {
@@ -157,13 +157,11 @@ class YouTubePlayerController {
 @Composable
 internal fun YouTubePlayerSurfaceHost(
     videoId: String,
-    title: String,
-    channelOrArtist: String?,
-    posterUrl: String?,
-    isYouTubeMusic: Boolean,
     startPositionMs: Long,
     sessionGeneration: Long,
     controller: YouTubePlayerController,
+    browsing: Boolean,
+    onQuality: (String?) -> Unit,
     onPlaybackUpdate: (isPlaying: Boolean, isBuffering: Boolean, positionMs: Long, durationMs: Long) -> Unit,
     onPlaybackEnded: (videoId: String, generation: Long) -> Unit,
     onPlaybackError: (videoId: String, errorCode: Int, message: String, isUnplayableOrRestricted: Boolean) -> Unit,
@@ -176,6 +174,8 @@ internal fun YouTubePlayerSurfaceHost(
         videoId.trim().takeIf { YouTubeUrlParser.isValidVideoId(it) }
     }
     val latestOnUpdate = rememberUpdatedState(onPlaybackUpdate)
+    val latestOnQuality = rememberUpdatedState(onQuality)
+    val latestBrowsing = rememberUpdatedState(browsing)
     val latestOnEnded = rememberUpdatedState(onPlaybackEnded)
     val latestOnError = rememberUpdatedState(onPlaybackError)
     val latestVideoId = rememberUpdatedState(safeVideoId.orEmpty())
@@ -194,7 +194,8 @@ internal fun YouTubePlayerSurfaceHost(
 
     // Some sign-in challenges leave the official player at UNSTARTED with metadata and
     // a duration, without ever sending onError. Don't infer a provider-specific cause.
-    LaunchedEffect(safeVideoId, sessionGeneration) {
+    LaunchedEffect(safeVideoId, sessionGeneration, browsing, activeEmbedHost) {
+        if (browsing) return@LaunchedEffect
         val vid = safeVideoId ?: return@LaunchedEffect
         kotlinx.coroutines.delay(15_000L)
         if (startedGeneration != sessionGeneration && failedGeneration != sessionGeneration) {
@@ -269,6 +270,11 @@ internal fun YouTubePlayerSurfaceHost(
                 modifier = Modifier
                     .fillMaxSize()
                     .testTag("youtube_iframe_webview"),
+                update = { webView ->
+                    // A catalog/queue takes over the screen. Never leave video playing underneath it.
+                    webView.visibility = if (browsing) View.INVISIBLE else View.VISIBLE
+                    if (browsing) controller.pause()
+                },
                 onRelease = { webView ->
                     createdWebView = null
                     mainHandler.removeCallbacksAndMessages(null)
@@ -284,6 +290,8 @@ internal fun YouTubePlayerSurfaceHost(
                             ViewGroup.LayoutParams.MATCH_PARENT
                         )
                         setBackgroundColor(AndroidColor.BLACK)
+                        isFocusable = true
+                        isFocusableInTouchMode = true
                         isVerticalScrollBarEnabled = false
                         isHorizontalScrollBarEnabled = false
 
@@ -368,6 +376,11 @@ internal fun YouTubePlayerSurfaceHost(
                             }
 
                             @JavascriptInterface
+                            fun onQualityChange(level: String?) {
+                                postIfActive { latestOnQuality.value(youTubeQualityLabel(level)) }
+                            }
+
+                            @JavascriptInterface
                             fun onStateChange(stateCode: Int) {
                                 postIfActive {
                                     when (stateCode) {
@@ -376,6 +389,7 @@ internal fun YouTubePlayerSurfaceHost(
                                             latestOnUpdate.value(false, true, -1L, -1L)
                                         }
                                         YT_STATE_PLAYING -> {
+                                            if (latestBrowsing.value) controller.pause()
                                             startedGeneration = latestGeneration.value
                                             failedGeneration = -1L
                                             isBuffering = false
@@ -383,6 +397,8 @@ internal fun YouTubePlayerSurfaceHost(
                                             latestOnUpdate.value(true, false, -1L, -1L)
                                         }
                                         YT_STATE_PAUSED -> {
+                                            // Explicitly paused players are usable even when autoplay was blocked.
+                                            startedGeneration = latestGeneration.value
                                             isBuffering = false
                                             controller.updateRuntimeState(false, -1L, -1L)
                                             latestOnUpdate.value(false, false, -1L, -1L)
@@ -427,6 +443,7 @@ internal fun YouTubePlayerSurfaceHost(
                                             YouTubeUrlParser.isValidVideoId(vid)
 
                                     if (shouldTryAlternateHost) {
+                                        latestOnQuality.value(null)
                                         retriedFallbackKey = attemptKey
                                         val alternateHost = if (activeEmbedHost == YOUTUBE_EMBED_HOST) {
                                             YOUTUBE_NOCOOKIE_EMBED_HOST
@@ -486,65 +503,23 @@ internal fun YouTubePlayerSurfaceHost(
             )
         }
 
-        // Subtle YouTube Music artwork + track context strip (never hides the IFrame player)
-        if (isYouTubeMusic) {
-            Surface(
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(top = 74.dp, end = 16.dp)
-                    .testTag("youtube_music_track_pill"),
-                shape = RoundedCornerShape(12.dp),
-                color = Color(0xCC0D0F14),
-                border = BorderStroke(0.75.dp, ObsidianOutline.copy(alpha = 0.7f))
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    PosterImageThumbnail(
-                        imageUrl = posterUrl,
-                        contentDescription = "$title artwork",
-                        modifier = Modifier
-                            .size(40.dp)
-                            .clip(RoundedCornerShape(8.dp))
-                    )
-                    Column(
-                        verticalArrangement = Arrangement.spacedBy(2.dp)
-                    ) {
-                        SubtitlePillBadge(text = "YT MUSIC", accent = StreamCyan)
-                        Text(
-                            text = title,
-                            style = MaterialTheme.typography.labelMedium,
-                            color = Color.White,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        if (!channelOrArtist.isNullOrBlank()) {
-                            Text(
-                                text = channelOrArtist,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = Color.White.copy(alpha = 0.72f),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                    }
-                }
-            }
-        }
-
-        if (isBuffering && safeVideoId != null) {
-            CircularProgressIndicator(
-                color = CinemaAmber,
-                strokeWidth = 3.dp,
-                modifier = Modifier
-                    .align(Alignment.Center)
-                    .size(42.dp)
-                    .testTag("youtube_buffering_indicator")
-            )
-        }
     }
+}
+
+/** Reported stream, never an inventory of selectable tracks or a promised resolution. */
+internal fun youTubeQualityLabel(level: String?): String? = when (level?.lowercase(Locale.ROOT)) {
+    "tiny" -> "144p"
+    "small" -> "240p"
+    "medium" -> "360p"
+    "large" -> "480p"
+    "hd720" -> "720p"
+    "hd1080" -> "1080p"
+    "hd1440" -> "1440p"
+    "hd2160" -> "2160p"
+    "hd2880" -> "2880p"
+    "hd4320" -> "4320p"
+    "highres" -> "High resolution"
+    else -> null
 }
 
 private const val JS_BRIDGE_NAME = "CineYtBridge"
@@ -653,6 +628,7 @@ internal fun buildYouTubeIframeHtml(
         events: {
           onReady: handlePlayerReady,
           onStateChange: handleStateChange,
+          onPlaybackQualityChange: handleQualityChange,
           onError: handlePlayerError
         }
       });
@@ -680,6 +656,7 @@ internal fun buildYouTubeIframeHtml(
         events: {
           onReady: handlePlayerReady,
           onStateChange: handleStateChange,
+          onPlaybackQualityChange: handleQualityChange,
           onError: handlePlayerError
         }
       });
@@ -751,6 +728,12 @@ $playerElement
     function handleStateChange(event) {
       try {
         $JS_BRIDGE_NAME.onStateChange(event.data);
+      } catch (e) {}
+    }
+
+    function handleQualityChange(event) {
+      try {
+        $JS_BRIDGE_NAME.onQualityChange(String(event.data));
       } catch (e) {}
     }
 

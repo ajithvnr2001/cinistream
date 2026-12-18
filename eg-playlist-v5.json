@@ -1,0 +1,171 @@
+{
+  "schemaVersion": 5,
+  "title": "CineStream · Open cinema & Tamil playlists",
+  "cdnMirrors": [],
+  "items": [
+    {
+      "id": "yt-playlist-kolangal-vikatan",
+      "type": "youtube_playlist",
+      "title": "Kolangal | கோலங்கள்",
+      "group": "YouTube Playlists",
+      "languages": ["Tamil"],
+      "genres": ["Drama"],
+      "tags": ["Serial", "Family"],
+      "channel": "VikatanTV",
+      "importMode": "playlist",
+      "sortOrder": "episode_asc",
+      "url": "https://www.youtube.com/playlist?list=PLKcGe9BTHkro47VkRPBnY9iixe9YRMrjX"
+    },
+    {
+      "id": "ytm-playlist-tamil-love-songs-2026",
+      "type": "youtube_music_playlist",
+      "title": "Love Songs 2026 Tamil",
+      "group": "YouTube Music",
+      "languages": ["Tamil"],
+      "genres": ["Music"],
+      "tags": ["Romance"],
+      "artist": "Redlist - Mejores Exitos",
+      "isYouTubeMusic": true,
+      "importMode": "playlist",
+      "sortOrder": "original",
+      "url": "https://music.youtube.com/playlist?list=PL4DBJO4oXOF06bm7ntRQgXioxhMCSFOW-"
+    },
+    {
+      "id": "mixed-v3-hls-movie",
+      "type": "movie",
+      "title": "Tears of Steel",
+      "group": "Open Movies",
+      "genres": ["Science fiction", "Drama"],
+      "languages": ["English"],
+      "tags": ["Blender", "Short film"],
+      "format": "HLS",
+      "year": 2012,
+      "duration": "12m",
+      "imdbId": "tt2285752",
+      "description": "A team of scientists and soldiers gathers in Amsterdam to avert disaster.",
+      "url": "https://demo.unified-streaming.com/k8s/features/stable/video/tears-of-steel/tears-of-steel.ism/.m3u8",
+      "mirrors": ["https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/TearsOfSteel.mp4"]
+    },
+    {
+      "id": "blender-collection",
+      "type": "collection",
+      "title": "Blender double feature",
+      "group": "Collections",
+      "tags": ["Blender", "Short film"],
+      "movies": [
+        {
+          "id": "open-bunny",
+          "part": 1,
+          "title": "Big Buck Bunny",
+          "year": 2008,
+          "genres": ["Animation", "Comedy"],
+          "duration": "09:56",
+          "format": "MP4",
+          "url": "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4"
+        },
+        {
+          "id": "open-sintel",
+          "part": 2,
+          "title": "Sintel",
+          "year": 2010,
+          "genres": ["Animation", "Fantasy"],
+          "languages": ["English"],
+          "duration": "14:48",
+          "format": "MP4",
+          "url": "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/Sintel.mp4"
+        }
+      ]
+    },
+    {
+      "id": "mixed-v3-mp4-series",
+      "type": "series",
+      "title": "Open Movies Showcase",
+      "group": "Series",
+      "genres": ["Animation"],
+      "tags": ["Blender", "Showcase"],
+      "year": 2008,
+      "seasons": [
+        {
+          "season": 1,
+          "title": "Early shorts",
+          "episodes": [
+            {
+              "id": "v3-s1e1",
+              "episode": 1,
+              "title": "Big Buck Bunny",
+              "duration": "9m",
+              "format": "MP4",
+              "url": "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4"
+            },
+            {
+              "id": "v3-s1e2",
+              "episode": 2,
+              "title": "Sintel",
+              "duration": "14m",
+              "format": "HLS",
+              "languages": ["English"],
+              "url": "https://bitdash-a.akamaihd.net/content/sintel/hls/playlist.m3u8"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "yt-individual-video-blender",
+      "type": "youtube_video",
+      "title": "Big Buck Bunny 60fps 4K",
+      "group": "YouTube Shorts & Films",
+      "channel": "Blender",
+      "publishedAt": "2014-11-10T14:00:00Z",
+      "duration": "10:35",
+      "genres": ["Animation", "Comedy"],
+      "qualities": ["4K"],
+      "tags": ["Short film"],
+      "url": "https://www.youtube.com/watch?v=aqz-KE-bpKQ"
+    },
+    {
+      "id": "yt-short-url-single-import",
+      "type": "youtube_video",
+      "title": "Sintel",
+      "importMode": "video",
+      "group": "YouTube Shorts & Films",
+      "genres": ["Animation", "Fantasy"],
+      "languages": ["English"],
+      "url": "https://www.youtube.com/watch?v=eRsGyueVLvQ&list=PL6B3937A5D230E335"
+    },
+    {
+      "id": "yt-video-playlist-blender-open-movies",
+      "type": "youtube_playlist",
+      "title": "Blender Open Movies",
+      "group": "YouTube Playlists",
+      "tags": ["Blender"],
+      "sortOrder": "newest",
+      "url": "https://www.youtube.com/playlist?list=PL6B3937A5D230E335"
+    },
+    {
+      "id": "ytm-individual-track",
+      "type": "youtube_music_track",
+      "title": "Spring",
+      "artist": "Blender Studio",
+      "group": "YouTube Music",
+      "genres": ["Music"],
+      "url": "https://music.youtube.com/watch?v=WhWc3b3KhnY"
+    },
+    {
+      "id": "yt-series-open-movies-multi-season",
+      "type": "youtube_series",
+      "title": "Open Cinema Anthology",
+      "group": "YouTube Shorts & Films",
+      "sortOrder": "original",
+      "seasons": [
+        {"season": 1, "title": "First films", "episodes": [
+          {"episode": 1, "title": "Big Buck Bunny", "videoId": "aqz-KE-bpKQ", "duration": "10:35"},
+          {"episode": 2, "title": "Sintel", "videoId": "eRsGyueVLvQ", "languages": ["English"]}
+        ]},
+        {"season": 2, "title": "New work", "episodes": [
+          {"episode": 1, "title": "Spring", "videoId": "WhWc3b3KhnY"}
+        ]}
+      ]
+    }
+  ]
+}

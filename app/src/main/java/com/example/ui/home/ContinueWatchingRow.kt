@@ -111,9 +111,11 @@ private fun ContinueWatchingCard(
 ) {
     val context = LocalContext.current
     val progress = ContinueWatchingHelper.progressFraction(item.lastPositionMs, item.durationMs)
-    val episodeBadge = ContinueWatchingHelper.formatEpisodeCode(item.seasonNumber, item.episodeNumber)
+    val isYouTube = item.formatName.startsWith("YOUTUBE", ignoreCase = true)
+    val episodeBadge = if (isYouTube) null else ContinueWatchingHelper.formatEpisodeCode(item.seasonNumber, item.episodeNumber)
     val remainingLabel = ContinueWatchingHelper.formatRemainingTime(item.lastPositionMs, item.durationMs)
-    val displayTitle = item.seriesTitle?.takeIf { it.isNotBlank() } ?: item.title
+    val displayTitle = if (isYouTube) com.example.model.youTubeHistoryTitle(item.title, item.seriesTitle)
+        else item.seriesTitle?.takeIf { it.isNotBlank() } ?: item.title
     val subtitleLine = if (!episodeBadge.isNullOrBlank()) {
         "$episodeBadge · $remainingLabel"
     } else {

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Publish CineStream 1.57 and refresh the 1.54–1.56 download pages. See docs/PREVIEW_RELEASES.md."""
+"""Publish CineStream 1.58 and refresh the 1.54–1.57 download pages. See docs/PREVIEW_RELEASES.md."""
 
 import argparse
 import getpass
@@ -29,12 +29,18 @@ REPO = None  # Private, temporary bare repository. Never modify the user's check
 GH = shutil.which('gh') or str(Path.home() / '.local/bin/gh')
 BASE = 'b96453bae38beb9ce23f688570a8f2e7797752f4'
 SUMS = 'SHA256SUMS.txt'
-CURRENT = 57
+CURRENT = 58
+EXAMPLE = 'eg-playlist-v5.json'
+EXAMPLE_SHA = '4401625b3ade7bac2f9a6185ca5c809ecafe334d17a450145359e3c0493a4b09'
 PREVIEWS = {
     56: '8d47b2f07633ac9381b18abf123142e99defb4c7fc1fe3457f408185265ef4c7',
     57: 'c47ca8e35eea95d0252f84337971fa0279c5bf5ab1d8c26eb51b8315ae5537b7',
+    58: 'fac68c156d6c5527c83d094f8e19208a63084b94fb9061f27eab8c62e16889ff',
 }
-SCRIPT56 = '77ec6746dc302a88c4b5094309b211a02b1cb12c724129c9fa8f11b5c43aaf65'
+SCRIPTS = {
+    56: '77ec6746dc302a88c4b5094309b211a02b1cb12c724129c9fa8f11b5c43aaf65',
+    57: 'c3af0e3497a63afd52b4a824b93a17d0b4a7eed9084395cc0241e9a5328ab56a',
+}
 OLD_BUNDLE = 'f28a81cfb08c7c4cc70b9d8629d680cf5f50e2cdaae79149dd1c76fa93555a20'
 OLD_SCRIPT = 'e0ff97607f085bf0040883e733bc686b8c20a7d0c0b0ee225f48f35bdbfa4eea'
 CI_HEADS = {54: 'f781bef8ee7d59c6832638cb232eb62f5bd77bdc', 55: 'aeee34a2ca6821cb71de802479d8bc7eb9f143d0'}
@@ -60,6 +66,10 @@ PREVIOUS = {
                'dd458aa3917d89beae9d6ececbb5e94bfa72cb68',
                '03c61887297e8feeba85adaf816f67bdfb282f68',
                'c8027e258f3d014a198cbdf8eee4f018b7850b951b7300adf912d26869b506b8'),
+    57: Target('3f1de4976f7ac2300231c8fe4f464481d4f8a2a5',
+               '2f52eb9bcaec09591116326d65b4b9e174c92612',
+               '3f1de4976f7ac2300231c8fe4f464481d4f8a2a5',
+               '02063a6de2072ca0eaec0868857b7333e7f248efe47b4b96ed2a2acb8c62a5e6'),
 }
 VERSIONS = (*PREVIOUS, CURRENT)
 DELIVERY_FILES = {'.gitattributes', 'README.md', 'docs/PREVIEW_RELEASES.md', 'docs/RELEASE.md',
@@ -134,12 +144,16 @@ def manifest(n, raw, checksum):
                 f'cinistream-v{n}.bundle', f'cinistream-v{n}.patch'}
     if n >= 56:
         expected.add(source_name(n))
+    if n == 58:
+        expected.add(EXAMPLE)
     rows = raw.decode('utf-8').splitlines()
     files = {name: sha for sha, _, name in (line.partition('  ') for line in rows)}
     require(len(rows) == len(expected) and set(files) == expected and
             all(re.fullmatch('[0-9a-f]{64}', sha) for sha in files.values()), f'Unexpected v1.{n} assets.')
     if n in PREVIEWS:
         require(files[apk_name(n)] == PREVIEWS[n], f'The 1.{n} signed Preview differs from the tested APK.')
+    if n == 58:
+        require(files[EXAMPLE] == EXAMPLE_SHA, 'Expected the reviewed public v5 example.')
     files[SUMS] = checksum
     return files
 
@@ -215,9 +229,11 @@ def prepare(root, checkout, targets):
                     not output('git', 'diff', '--name-only', parents[0], target.head, '--', '.github'),
                     f'Unexpected 1.{n} parent or workflow.')
             if n == CURRENT:
-                require(script == Path(__file__).read_bytes(), 'Use publish-cinistream.py from the 1.57 kit.')
+                require(script == Path(__file__).read_bytes(), f'Use publish-cinistream.py from the 1.{n} kit.')
+                example = subprocess.check_output(['git', 'show', target.head + ':' + EXAMPLE], cwd=REPO)
+                require(hashlib.sha256(example).hexdigest() == EXAMPLE_SHA, 'The tagged v5 example differs.')
             else:
-                require(hashlib.sha256(script).hexdigest() == SCRIPT56, 'Unexpected historical 1.56 script.')
+                require(hashlib.sha256(script).hexdigest() == SCRIPTS[n], f'Unexpected historical 1.{n} script.')
         else:
             ci = CI_HEADS[n]
             require(output('git', 'diff', '--name-only', target.source, ci) == '.github/workflows/android.yml',
@@ -226,7 +242,7 @@ def prepare(root, checkout, targets):
             changed = output('git', 'diff', '--no-renames', '--name-only', ci, target.head).splitlines()
             require(set(changed) == DELIVERY_FILES and hashlib.sha256(script).hexdigest() == OLD_SCRIPT,
                     'Unexpected delivery files: ' + version)
-    print('Verified 4 branches, 4 annotated tags and all 30 release files. 1.57:', targets[CURRENT].head, flush=True)
+    print('Verified 5 branches, 5 annotated tags and all 39 release files. 1.58:', targets[CURRENT].head, flush=True)
 
 
 def remote_refs(expected):
@@ -239,7 +255,7 @@ def confirm_refs(expected):
 
 def push(expected):
     current = remote_refs(expected)
-    # All six historical refs are already public. Only create the reviewed new pair.
+    # All eight historical refs are already public. Only create the reviewed new pair.
     additions = {}
     for ref, sha in expected.items():
         if ref.endswith(f'/v1.{CURRENT}') and ref not in current:
@@ -247,28 +263,33 @@ def push(expected):
         else:
             require(current.get(ref) == sha, 'Unexpected or missing remote ref: ' + ref)
     if additions:
-        print('Pushing the reviewed 1.57 refs atomically…', flush=True)
+        print('Pushing the reviewed 1.58 refs atomically…', flush=True)
         helper = '!' + shlex.quote(GH) + ' auth git-credential'
         subprocess.run(['git', '-c', 'credential.helper=', '-c', 'credential.helper=' + helper,
                         'push', '--atomic', '--no-follow-tags', 'origin',
                         *(f'{sha}:{ref}' for ref, sha in additions.items())], cwd=REPO, check=True)
         confirm_refs(expected)
-    print('Verified all 4 remote branches and annotated tags.', flush=True)
+    print('Verified all 5 remote branches and annotated tags.', flush=True)
+
+
+def matching_run(runs, n, head):
+    return next((r for r in runs if r['head_branch'] == f'release/v1.{n}' and r['head_sha'] == head
+                 and r['event'] == 'push' and r['path'] == '.github/workflows/android.yml'), None)
 
 
 def android_run(get, n, head):
     runs = get(f'actions/runs?head_sha={head}&event=push&per_page=30')['workflow_runs']
-    return next((r for r in runs if r['head_branch'] == f'release/v1.{n}' and r['head_sha'] == head
-                 and r['event'] == 'push' and r['path'] == '.github/workflows/android.yml'), None)
+    return matching_run(runs, n, head)
 
 
 def verify_ci(targets):
     deadline = time.monotonic() + 50 * 60
     seen = {}
-    print('Checking four Android verification push runs (up to 50 minutes)…', flush=True)
+    remaining = dict(targets)
+    print('Checking five Android verification push runs (up to 50 minutes)…', flush=True)
     while time.monotonic() < deadline:
         pending = []
-        for n, target in targets.items():
+        for n, target in list(remaining.items()):
             run = android_run(api, n, target.head)
             if run and run['html_url'] != seen.get(n):
                 seen[n] = run['html_url']
@@ -277,6 +298,7 @@ def verify_ci(targets):
                 pending.append(f'1.{n}')
             else:
                 require(run['conclusion'] == 'success', 'Android verification failed: ' + run['html_url'])
+                del remaining[n]
         if not pending:
             return
         time.sleep(15)
@@ -305,7 +327,13 @@ def release_notes(n, head, files, existing):
                57: 'Choose picture, audio and subtitles independently, including when the movies have '
                    'different lengths. Open **Mix editions**, attach B, then choose **Subtitles** to '
                    'select a track from A, a track from B or **Off**. A sets the running time. When '
-                   'B ends first, A continues; rewind to restore the mix.'}[n]
+                   'B ends first, A continues; rewind to restore the mix.',
+               58: 'Search titles, films and episodes. Combine filters, jump to a row and return to your results '
+                   'on phones and Android TV. **Ep 4** finds the episode; **#692** finds the list position. '
+                   'YouTube keeps its own title and controls. Use **Quality** below the video for guidance '
+                   'and the quality reported by YouTube. Availability depends on YouTube.\n\n'
+                   f'[Public v5 example]({download(n, EXAMPLE)}) · '
+                   f'[Playlist guide]({WEB}/blob/{head}/docs/PLAYLIST-v5.md)'}[n]
     return f'''{START}
 ## [Download CineStream 1.{n} Preview APK]({download(n, name)})
 
@@ -358,15 +386,19 @@ def inspect_release(n, head, files, folder, release):
     return missing
 
 
-def inventory(root, targets, assets):
+def list_releases(get):
     releases = []
     page = 1
     while True:
-        batch = api(f'releases?per_page=100&page={page}')
+        batch = get(f'releases?per_page=100&page={page}')
         releases.extend(batch)
         if len(batch) < 100:
-            break
+            return releases
         page += 1
+
+
+def inventory(root, targets, assets):
+    releases = list_releases(api)
     result = {}
     for n, target in targets.items():
         matches = [r for r in releases if r['tag_name'] == f'v1.{n}']
@@ -449,6 +481,9 @@ def public_bytes(url, limit):
             require(r.status == 200 and r.geturl().startswith('https://'), 'Invalid response: ' + url)
             data = r.read(limit + 1)
     except HTTPError as exc:
+        if exc.code in (403, 429) and url.startswith('https://api.github.com/'):
+            raise SystemExit(f'GitHub API returned HTTP {exc.code}. Check the public release pages and retry '
+                             '--verify later. Verification is read-only.') from None
         raise SystemExit(f'Public download returned HTTP {exc.code}: {url}') from None
     except (URLError, OSError, HTTPException):
         raise SystemExit('Public download interrupted. Retry with --verify: ' + url) from None
@@ -460,23 +495,30 @@ def verify_downloads(targets):
     def get(path):
         return json.loads(public_bytes(f'https://api.github.com/repos/{PROJECT}/{path}', 4 * 1024 * 1024))
 
-    print('Verifying four public releases and downloading signed APKs and source assets anonymously…', flush=True)
+    print('Verifying five releases and downloading signed APKs, source assets and the public v5 example anonymously…', flush=True)
+    # Batch public reads; the anonymous API allowance is shared by the outgoing IP.
+    objects = {row['ref']: row['object'] for prefix in ('heads/release/v1.', 'tags/v1.')
+               for row in get('git/matching-refs/' + prefix)}
+    releases = list_releases(get)
+    recent = get('actions/runs?event=push&per_page=100')['workflow_runs']
     for n in reversed(VERSIONS):
         target = targets[n]
         for ref, sha in refs({n: target}).items():
-            obj = get('git/ref/' + ref.removeprefix('refs/'))['object']
+            obj = objects.get(ref, {})
             kind = 'tag' if ref.startswith('refs/tags/') else 'commit'
-            require(obj['sha'] == sha and obj['type'] == kind, 'Unexpected public ref: ' + ref)
+            require(obj.get('sha') == sha and obj.get('type') == kind, 'Missing or unexpected public ref: ' + ref)
         tagged = get('git/tags/' + target.tag)['object']
         require(tagged['type'] == 'commit' and tagged['sha'] == target.source, f'Unexpected v1.{n} tag target.')
-        run = android_run(get, n, target.head)
+        run = matching_run(recent, n, target.head) or android_run(get, n, target.head)
         require(run and run['status'] == 'completed' and run['conclusion'] == 'success',
                 f'Expected a successful 1.{n} Android push run.')
         print('Verified public refs and Android verification:', run['html_url'], flush=True)
-        live = get(f'releases/tags/v1.{n}')
+        matches = [r for r in releases if r['tag_name'] == f'v1.{n}']
+        require(len(matches) == 1, f'Expected one public release for 1.{n}.')
+        live = matches[0]
         files = manifest(n, public_bytes(download(n, SUMS), 4096), target.manifest)
         check_public(n, target.head, files, live)
-        for kind, name in [('APK', apk_name(n)), ('source', source_name(n))]:
+        for kind, name in [('APK', apk_name(n)), ('source', source_name(n)), ('example', EXAMPLE)]:
             if name not in files:
                 continue
             size = next(a['size'] for a in live['assets'] if a['name'] == name)
@@ -485,7 +527,7 @@ def verify_downloads(targets):
             require(len(data) == size and hashlib.sha256(data).hexdigest() == files[name],
                     f'Public {kind} checksum mismatch: {name}')
             print(f'Verified public {kind} ({size:,} bytes): {url}', flush=True)
-    print('Verified all 4 public Preview APKs, 2 source assets and 30 GitHub asset digests.', flush=True)
+    print('Verified all 5 public Preview APKs, 3 source assets, the v5 example and 39 GitHub asset digests.', flush=True)
 
 
 def main():

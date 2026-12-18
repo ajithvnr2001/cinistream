@@ -1,15 +1,16 @@
 # CineStream — Universal Cinema Media Player for Android Mobile & Android TV
 
-**CineStream** (`com.aistudio.cinestream.vqxkpm`, **v1.57 / versionCode 57**) is an Android video streaming and local media player built with Kotlin, Jetpack Compose, AndroidX Media3 (`1.11.1`), Cronet, NextLib FFmpeg and WireGuard.
+**CineStream** (`com.aistudio.cinestream.vqxkpm`, **v1.58 / versionCode 58**) is an Android video streaming and local media player built with Kotlin, Jetpack Compose, AndroidX Media3 (`1.11.1`), Cronet, NextLib FFmpeg and WireGuard.
 
 The R8 builds cover `arm64-v8a`, `armeabi-v7a` and `x86_64`. The **Preview** app installs alongside v1.53 with its own data. An in-place update requires the original signing certificate. See [build and release instructions](docs/RELEASE.md). The root APKs are historical builds.
 
 ## Download for Android phones and Android TV
 
-**Install `cinistream-v57-preview.apk` to choose picture, audio and subtitles independently.** It updates the matching 1.54–1.56 Previews in place. Use the signed file from the 1.57 kit or [GitHub Releases](https://github.com/ajithvnr2001/cinistream/releases) when published. See [1.57 installation and test results](docs/RELEASE-v1.57.md).
+**Install `cinistream-v58-preview.apk` to search across movies, collections and episodes.** It updates matching 1.54–1.57 Previews in place. Use the signed file from the 1.58 kit or [GitHub Releases](https://github.com/ajithvnr2001/cinistream/releases) when published. See [installation and test results](docs/RELEASE-v1.58.md).
 
 | Signed APK (Android 7+) | What's included | Release files |
 | --- | --- | --- |
+| **[Download 1.58 Preview](https://github.com/ajithvnr2001/cinistream/releases/download/v1.58/cinistream-v58-preview.apk)** | Filter the catalog, jump through long queues and use YouTube's controls without a second timeline. | [1.58 notes, source, checksums and QA](https://github.com/ajithvnr2001/cinistream/releases/tag/v1.58) |
 | **[Download 1.57 Preview](https://github.com/ajithvnr2001/cinistream/releases/download/v1.57/cinistream-v57-preview.apk)** | Mix any available picture, soundtrack and subtitle track from either movie, or turn captions off. Different lengths work. | [1.57 notes, source, checksums and QA](https://github.com/ajithvnr2001/cinistream/releases/tag/v1.57) |
 | **[Download 1.56 Preview](https://github.com/ajithvnr2001/cinistream/releases/download/v1.56/cinistream-v56-preview.apk)** | Mix any supported picture and soundtrack across two movies of different lengths. | [1.56 notes, source, checksums and QA](https://github.com/ajithvnr2001/cinistream/releases/tag/v1.56) |
 | **[Download 1.55 Preview](https://github.com/ajithvnr2001/cinistream/releases/download/v1.55/cinistream-v55-preview.apk)** | All 1.54 fixes, plus independent picture and sound from two editions of a movie. | [1.55 notes, checksums and QA](https://github.com/ajithvnr2001/cinistream/releases/tag/v1.55) |
@@ -20,6 +21,17 @@ Versions 1.55 and 1.56 take captions from A only. Version 1.55 also limits runti
 ---
 
 ## Key Features
+
+### Find a film or episode
+
+1. Open **JSON Catalog → File** with the [v5 example](eg-playlist-v5.json), or use **URL** for a raw JSON feed. Existing playlists still work.
+2. Search across titles, episodes and films. Combine a type with **Filters** such as **Language**, **Year** or **Format**. Open a **Match** to go straight to the film or season. **Back** returns to the filtered catalog.
+3. **Ep 4** finds an episode labeled “Episode 04”. **#692** finds a YouTube playlist position. **Ep ↑** orders numbered episodes for the queue and Next/Previous. Search and watch filters only narrow the view.
+4. From a row on TV, press **Left** for filters or **Right** for Jump. On a phone, swipe the chip row for more choices. See the [v5 guide and offline converter](docs/PLAYLIST-v5.md).
+
+### Choose YouTube quality
+
+YouTube displays the title, timeline and settings. Select **Quality** below the video, then use **Settings → Quality** in YouTube when available. A label like **Quality · 720p** is the last level YouTube reported. On TV use **Left/Right**, **OK**, then **Back**. If embedding is restricted, use **Open in YouTube**. Direct streams keep CineStream's own resolution selector.
 
 ### Mix two editions of a movie
 
@@ -84,8 +96,10 @@ Versions 1.55 and 1.56 take captions from A only. Version 1.55 also limits runti
 
 | Document | Description |
 | :--- | :--- |
+| [**1.58 Preview**](docs/RELEASE-v1.58.md) | Install the update and see phone and Android TV results. |
+| [**Playlist v5**](docs/PLAYLIST-v5.md) | Add optional metadata, filter, search, navigate by remote and use YouTube quality controls. |
 | [**1.57 Preview**](docs/RELEASE-v1.57.md) | Mix picture, audio and subtitles from two movies, test transitions and install the update. |
-| [**Preview downloads and publishing**](docs/PREVIEW_RELEASES.md) | Install, test, get source and publish 1.57 with `publish-cinistream.py` for all four Previews. |
+| [**Preview downloads and publishing**](docs/PREVIEW_RELEASES.md) | Install, test, get source and publish 1.58 with `publish-cinistream.py` for all five Previews. |
 | [**Builds and releases**](docs/RELEASE.md) | Preview and original-package APKs, verification, signing, CI and device checks. |
 | [**Architecture & Codebase Guide**](docs/ARCHITECTURE.md) | MVVM architecture, playback and recovery, modular UI hosts, Room and Keystore persistence. |
 | [**Decoder, Transport & Playback Engine**](docs/DECODER_AND_PLAYBACK_ENGINE.md) | Media3 `1.11.1`, Play Services Cronet HTTP/3 + `QuicThroughputWatchdog`, v1.51 `VideoFreezeWatchdog` & surface-safe 3-tier recovery, HDR10/Dolby Vision SDR tone mapping (`HdrToneMappingEngine` / `HdrToneMapGlEffect`) & TV multi-codec/ABR stabilization, v1.49–v1.50 `AutoSyncEngine` / `MkvSyncInspector` / `SpeechVadAudioProcessor`, v1.46 `SubtitlePlacementEngine`, v1.45 `VideoResizeEngine`, v1.40 `ParallelPrefetchEngine`, `NordLynxEngine` WireGuard + DoH, NextLib FFmpeg 10-bit, `FrameDropAnalyzer`, `AudioSyncMediaSource`, `ExternalAudioMediaSource`, Night Mode DSP, HLS subtitle transcoding, and 8×/4×→1× resumable offline downloads. |
@@ -167,6 +181,8 @@ adb install -r app/build/outputs/apk/preview/app-preview.apk
 ├── eg-playlist.json                   # Sample unified Movie + Multi-Season Series + CDN playlist
 ├── eg-playlist-v2.json                # Sample Movies + Movie Collections (nested & flat-grouped) + Series playlist
 ├── eg-playlist-v3.json                # Sample v3 playlist with auto-loaded External Audio URLs (Movies, Collections & Series)
+├── eg-playlist-v4.json                # YouTube and YouTube Music
+├── eg-playlist-v5.json                # Searchable mixed catalog, optional labels and episode order
 ├── .env.example                       # Optional secret placeholder (NORDVPN_ACCESS_TOKEN)
 ├── docs/
 │   ├── RELEASE.md                     # Building, signing and verifying the APKs
@@ -198,6 +214,7 @@ adb install -r app/build/outputs/apk/preview/app-preview.apk
 
 ## Version History Highlights
 
+- **[v1.58](docs/RELEASE-v1.58.md):** Browse a [v5 playlist](docs/PLAYLIST-v5.md), search across seasons, filter by metadata or watch progress, jump to either end and use the YouTube dock below the video.
 - **[v1.57](docs/RELEASE-v1.57.md):** Choose captions from A, B or Off with any available picture and soundtrack, including playlist subtitles and HLS text renditions.
 - **[v1.56](docs/RELEASE-v1.56.md):** Mix movies of different lengths. A owns the timeline; rewind restores a shorter B.
 - **[v1.55](docs/RELEASE-v1.55.md):** Mix audio and video across two editions, switch quality per edition, restore A on removal, and keep captions available after switching them off and back on.

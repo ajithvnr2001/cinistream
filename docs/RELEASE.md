@@ -1,15 +1,16 @@
 # Building and releasing CineStream
 
-See [1.57 Preview](RELEASE-v1.57.md) for the current APK and results. Use [Preview downloads and publishing](PREVIEW_RELEASES.md) for the combined 1.54–1.57 kit and its single Python publisher.
+See [1.58 Preview](RELEASE-v1.58.md) for the current APK and results. Use [Preview downloads and publishing](PREVIEW_RELEASES.md) for the combined 1.54–1.58 kit and its single Python publisher.
 
 Use JDK 21, the checked-in Gradle wrapper, Android SDK platform 36.1, build tools 36.0.0 and Python 3. Run from the project root. No account or service key is needed for the normal build. Use a clean workspace with the example defaults for redistributable builds.
 
-Release notes: [1.57 — Independent subtitles](RELEASE-v1.57.md) · [1.56 — Different running times](RELEASE-v1.56.md) · [1.55 — Mix editions](RELEASE-v1.55.md) · [1.54 — Playback and reliability](RELEASE-v1.54.md).
+Release notes: [1.58 — Playlist v5 and YouTube controls](RELEASE-v1.58.md) · [1.57 — Independent subtitles](RELEASE-v1.57.md) · [1.56 — Different running times](RELEASE-v1.56.md) · [1.55 — Mix editions](RELEASE-v1.55.md) · [1.54 — Playback and reliability](RELEASE-v1.54.md).
 
 ```sh
 ./gradlew --no-configuration-cache :app:testDebugUnitTest :app:lintDebug \
   :app:assemblePreview :app:lintPreview :app:assembleSideload :app:lintSideload
 python3 scripts/release_report.py
+python3 -B -m unittest discover -s scripts -p 'test_*.py' -b
 ```
 
 The report reads APK metadata, checks for the offline demo and all three native ABIs, hashes the actual APKs and reads test and lint XML. Run the full suite first. Only the S3/Tigris and YouTube live integration tests may skip when the corresponding service is unconfigured. `.github/workflows/android.yml` runs these checks on PRs, release branches and main. Record the exact commit and attach the resulting summary and SHA-256 manifest to each release. Recompute hashes after signing.
@@ -43,6 +44,8 @@ Use a minified build on a phone and Android TV. Record the device, Android versi
 5. Verify remote focus, audio/subtitle selection, delays, quality selection, recovery, pause and resume, including HDR/Dolby Vision on capable hardware.
 6. Follow the [two-edition checks](TESTING_AND_TROUBLESHOOTING.md#15-mixing-two-movie-editions). Cover MP4, MKV, adaptive HLS, both length orders, crossing the shorter source's end by playback and by seek, file picker cancellation, independent playlist headers and recovery from unavailable B. Verify A/B/Off captions on the actual display with each picture and soundtrack. Check that A's selections survive attachment and removal, and a clipped cue clears when playback ends.
 7. Seed **Continue Watching** in the previous Preview and update it with `adb install -r` using the same Preview signer. Resume the movie, mix in B, restart the process and check that only A is in history and the player starts with A alone.
+8. Follow [Playlist v5](PLAYLIST-v5.md). Check combined filters, matched film and season, filtered Back, watch progress, search submission, no results, unavailable rows, Jump and the last row above the navigation bar. Compare `Ep 4` and `#692` on a large test queue. Check the order in both directions during playback.
+9. Verify that only YouTube draws on the video. Check Quality guidance, native focus, Full screen, Back, error recovery and handoff. Record actual provider restrictions separately from synthetic quality events. Publish only the reviewed public example.
 
 ## Lint follow-up by component
 

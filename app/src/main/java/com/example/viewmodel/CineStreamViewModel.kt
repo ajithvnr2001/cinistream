@@ -153,6 +153,11 @@ data class ActiveMediaSession(
 ) {
     val isYouTube: Boolean
         get() = !youtubeVideoId.isNullOrBlank() || format.isYouTubeFormat
+
+    val visibleEpisodeBadge: String?
+        get() = episodeCodeLabel?.takeUnless { code ->
+            title.contains(" · $code — ") || title.contains(" · S$seasonNumber E$episodeNumber — ")
+        }
 }
 
 data class CineStreamUiState(
@@ -287,7 +292,7 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
         )
 
     val episodeProgressMap: StateFlow<Map<String, Float>> = history
-        .map { ContinueWatchingHelper.buildEpisodeProgressMap(it) }
+        .map { ContinueWatchingHelper.buildEpisodeProgressMap(it, scopeBySeries = true) }
         .stateIn(
             scope = viewModelScope,
             started = SharingStarted.WhileSubscribed(5000),
@@ -1486,7 +1491,7 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
                 )
             }
             startPlayback(
-                title = "${series.title} · ${episode.codeLabel} — ${episode.title}",
+                title = episode.playbackTitle(series.title),
                 sourceUri = episode.url,
                 format = effectiveFormat,
                 isLocalFile = episode.url.startsWith("content://") || episode.url.startsWith("file://"),
@@ -1498,8 +1503,8 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
                 headers = episode.headers,
                 seriesItemId = series.id,
                 seriesTitle = series.title,
-                seasonNumber = episode.seasonNumber,
-                episodeNumber = episode.episodeNumber,
+                seasonNumber = episode.seasonNumber.takeUnless { isYtEp },
+                episodeNumber = if (isYtEp) episode.titledEpisode else episode.episodeNumber,
                 episodeId = episode.id,
                 episodeCodeLabel = episode.codeLabel,
                 posterUrl = episode.imageUrl ?: series.imageUrl,
@@ -1853,7 +1858,7 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
 
     fun onYouTubePlaybackEnded(videoId: String, generation: Long) {
         val session = _uiState.value.activeSession ?: return
-        if (!session.isYouTube) return
+        if (!session.isYouTube || session.youtubeVideoId != videoId || session.sessionGeneration != generation) return
         val dedupeKey = "${session.seriesItemId.orEmpty()}:${session.episodeId.orEmpty()}:$videoId"
         if (!youtubeCompletionGuard.tryConsume(dedupeKey, generation)) return
 
@@ -1887,7 +1892,9 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
         if (!session.isYouTube || session.youtubeVideoId != videoId) return
         val seriesId = session.seriesItemId
         val episodeId = session.episodeId
-        if (isUnplayableOrRestricted && !seriesId.isNullOrBlank() && !episodeId.isNullOrBlank()) {
+        // A device-wide embed restriction (e.g. 150) must not burn through the rest of
+        // a 700-video playlist. Keep the requested video available for Retry / handoff.
+        if (errorCode == 100 && isUnplayableOrRestricted && !seriesId.isNullOrBlank() && !episodeId.isNullOrBlank()) {
             failedYouTubeEpisodeIds.add(episodeId)
             val container = _jsonPlaylistState.value.allItems.firstOrNull { it.id == seriesId }
             val nextEp = container?.findNextEpisode(
@@ -2931,7 +2938,7 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
         }
 
         val session = ActiveMediaSession(
-            title = title,
+            title = if (isYouTube) com.example.model.youTubeHistoryTitle(title, seriesTitle ?: existingRecord?.seriesTitle) else title,
             sourceUri = sourceUri,
             format = effectiveFormat,
             isLocalFile = isLocalFile,
@@ -2942,10 +2949,11 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
             headers = headers,
             seriesItemId = seriesItemId ?: existingRecord?.seriesId,
             seriesTitle = seriesTitle ?: existingRecord?.seriesTitle,
-            seasonNumber = seasonNumber ?: existingRecord?.seasonNumber,
-            episodeNumber = episodeNumber ?: existingRecord?.episodeNumber,
+            seasonNumber = if (isYouTube) null else seasonNumber ?: existingRecord?.seasonNumber,
+            episodeNumber = if (isYouTube) com.example.model.episodeInTitle(title) else episodeNumber ?: existingRecord?.episodeNumber,
             episodeId = episodeId ?: existingRecord?.episodeId,
-            episodeCodeLabel = episodeCodeLabel ?: ContinueWatchingHelper.formatEpisodeCode(
+            episodeCodeLabel = if (isYouTube) com.example.model.episodeInTitle(title)?.let { "Ep $it" }
+                else episodeCodeLabel ?: ContinueWatchingHelper.formatEpisodeCode(
                 seasonNumber ?: existingRecord?.seasonNumber,
                 episodeNumber ?: existingRecord?.episodeNumber
             ),
@@ -3005,7 +3013,7 @@ class CineStreamViewModel(application: Application) : AndroidViewModel(applicati
         }
 
         historyRepo.recordPlayback(
-            title = title,
+            title = session.title,
             sourceUri = sourceUri,
             format = effectiveFormat,
             isLocalFile = isLocalFile,

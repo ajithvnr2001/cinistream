@@ -23,12 +23,20 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import androidx.core.net.toUri
 import com.example.remote.QrCodeMatrixGenerator
+import com.example.player.YouTubeUrlParser
 import com.example.ui.components.tvFocusHighlight
 import com.example.ui.remote.QrCodeCanvas
 
+internal fun youTubeHandoffUrl(videoId: String, positionMs: Long, short: Boolean = false): String {
+    require(YouTubeUrlParser.isValidVideoId(videoId))
+    val base = if (short) "https://youtu.be/$videoId" else "https://www.youtube.com/watch?v=$videoId"
+    val seconds = positionMs.coerceAtLeast(0) / 1000
+    return if (seconds == 0L) base else base + (if (short) "?" else "&") + "t=${seconds}s"
+}
+
 /** Android TV can resolve HTTPS to a placeholder that only displays a missing-app toast. */
-internal fun openYouTube(context: Context, videoId: String): Boolean {
-    val url = "https://www.youtube.com/watch?v=$videoId".toUri()
+internal fun openYouTube(context: Context, videoId: String, positionMs: Long): Boolean {
+    val url = youTubeHandoffUrl(videoId, positionMs).toUri()
     val intent = Intent(Intent.ACTION_VIEW, url)
     val target = intent.resolveActivity(context.packageManager) ?: return false
     if (target.packageName == "com.android.tv.frameworkpackagestubs") return false
@@ -43,8 +51,8 @@ internal fun openYouTube(context: Context, videoId: String): Boolean {
 }
 
 @Composable
-internal fun YouTubeLinkDialog(videoId: String, onDismiss: () -> Unit) {
-    val url = "https://youtu.be/$videoId"
+internal fun YouTubeLinkDialog(videoId: String, positionMs: Long, onDismiss: () -> Unit) {
+    val url = youTubeHandoffUrl(videoId, positionMs, short = true)
     val matrix = remember(url) { QrCodeMatrixGenerator.generate(url) }
     AlertDialog(
         onDismissRequest = onDismiss,

@@ -37,13 +37,11 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
@@ -64,7 +62,6 @@ import com.example.ui.theme.ObsidianSurface
 import com.example.ui.theme.ObsidianSurfaceHigh
 import com.example.ui.theme.StreamCyan
 import com.example.ui.theme.SubtitleEmerald
-import kotlinx.coroutines.delay
 
 /**
  * Movie Collection / Franchise detail sheet (e.g. Resident Evil, Final Destination, Evil Dead).
@@ -80,48 +77,43 @@ fun CollectionDetailSheet(
     isEnrichingImdb: Boolean = false,
     onDismiss: () -> Unit,
     onSelectMovie: (JsonPlaylistItem, CollectionMovie) -> Unit,
-    onDownloadMovie: ((JsonPlaylistItem, CollectionMovie) -> Unit)? = null
+    onDownloadMovie: ((JsonPlaylistItem, CollectionMovie) -> Unit)? = null,
+    initialChildId: String? = null
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val orderedMovies = remember(collection.collectionMovies) { collection.orderedCollectionMovies() }
-    val watchedCount = remember(orderedMovies, movieProgressMap) {
-        orderedMovies.count { movie ->
-            val progress = movieProgressMap[movie.id] ?: movieProgressMap[movie.url] ?: 0f
-            progress >= ContinueWatchingHelper.COMPLETED_FRACTION
-        }
+    fun progress(movie: CollectionMovie) =
+        ContinueWatchingHelper.childProgress(movieProgressMap, collection.id, movie.id, movie.url)
+    val watchedCount = remember(collection.id, orderedMovies, movieProgressMap) {
+        orderedMovies.count { progress(it) >= ContinueWatchingHelper.COMPLETED_FRACTION }
     }
-    val nextMovieToPlay = remember(orderedMovies, activeMovieId, movieProgressMap) {
-        orderedMovies.firstOrNull { it.id == activeMovieId }
+    val nextMovieToPlay = remember(collection.id, orderedMovies, initialChildId, activeMovieId, movieProgressMap) {
+        orderedMovies.firstOrNull { it.id == initialChildId }
+            ?: orderedMovies.firstOrNull { it.id == activeMovieId }
             ?: orderedMovies.firstOrNull { movie ->
-                val p = movieProgressMap[movie.id] ?: movieProgressMap[movie.url] ?: 0f
+                val p = progress(movie)
                 p >= ContinueWatchingHelper.MIN_RESUME_FRACTION && p < ContinueWatchingHelper.COMPLETED_FRACTION
             }
-            ?: orderedMovies.firstOrNull { movie ->
-                val p = movieProgressMap[movie.id] ?: movieProgressMap[movie.url] ?: 0f
-                p < ContinueWatchingHelper.COMPLETED_FRACTION
-            }
+            ?: orderedMovies.firstOrNull { progress(it) < ContinueWatchingHelper.COMPLETED_FRACTION }
             ?: orderedMovies.firstOrNull()
     }
-    val primaryFocusRequester = remember { FocusRequester() }
-
-    LaunchedEffect(collection.id) {
-        delay(120L)
-        runCatching { primaryFocusRequester.requestFocus() }
-    }
+    val navigation = rememberBrowseNavigation()
+    val compact = LocalConfiguration.current.screenHeightDp < 480
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
+        sheetMaxWidth = 820.dp,
+        dragHandle = null,
         containerColor = ObsidianSurface,
         contentColor = MaterialTheme.colorScheme.onSurface
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 20.dp)
-                .padding(bottom = 26.dp)
+                .browseSheetPadding()
                 .testTag("collection_detail_sheet"),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
+            verticalArrangement = Arrangement.spacedBy(if (compact) 6.dp else 12.dp)
         ) {
             // Collection Hero Header with layered stacked poster frame
             Row(
@@ -129,7 +121,7 @@ fun CollectionDetailSheet(
                 horizontalArrangement = Arrangement.spacedBy(16.dp),
                 verticalAlignment = Alignment.Top
             ) {
-                Box(
+                if (!compact) Box(
                     modifier = Modifier
                         .width(84.dp)
                         .height(114.dp)
@@ -205,9 +197,9 @@ fun CollectionDetailSheet(
 
                     Text(
                         text = collection.title,
-                        style = MaterialTheme.typography.headlineSmall,
+                        style = if (compact) MaterialTheme.typography.titleMedium else MaterialTheme.typography.headlineSmall,
                         color = MaterialTheme.colorScheme.onSurface,
-                        maxLines = 2,
+                        maxLines = if (compact) 1 else 2,
                         overflow = TextOverflow.Ellipsis
                     )
 
@@ -226,7 +218,7 @@ fun CollectionDetailSheet(
                         )
                     }
 
-                    if (!collection.description.isNullOrBlank()) {
+                    if (!compact && !collection.description.isNullOrBlank()) {
                         Text(
                             text = collection.description,
                             style = MaterialTheme.typography.bodySmall,
@@ -259,8 +251,7 @@ fun CollectionDetailSheet(
             }
 
             if (nextMovieToPlay != null) {
-                val nextProgress = movieProgressMap[nextMovieToPlay.id]
-                    ?: movieProgressMap[nextMovieToPlay.url] ?: 0f
+                val nextProgress = progress(nextMovieToPlay)
                 val isResuming = nextProgress >= ContinueWatchingHelper.MIN_RESUME_FRACTION &&
                     nextProgress < ContinueWatchingHelper.COMPLETED_FRACTION
                 val ctaLabel = when {
@@ -301,17 +292,21 @@ fun CollectionDetailSheet(
 
             HorizontalDivider(color = ObsidianOutline.copy(alpha = 0.55f))
 
-            val focusIdx = orderedMovies.indexOfFirst { it.id == nextMovieToPlay?.id }.takeIf { it >= 0 } ?: 0
+            // A resume suggestion in the CTA is not an explicit request to jump past earlier films.
+            val focusIdx = orderedMovies.indexOfFirst { it.id == (initialChildId ?: activeMovieId) }.coerceAtLeast(0)
+            navigation.Bind(orderedMovies.size, focusIdx, collection.id)
             LazyColumn(
+                state = navigation.state,
                 modifier = Modifier
                     .fillMaxWidth()
+                    .then(navigation.keys(orderedMovies.size))
                     .heightIn(max = 420.dp),
                 contentPadding = PaddingValues(vertical = 2.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 itemsIndexed(orderedMovies, key = { _, movie -> movie.id }) { idx, movie ->
                     val isActive = movie.id == activeMovieId
-                    val progressFraction = movieProgressMap[movie.id] ?: movieProgressMap[movie.url] ?: 0f
+                    val progressFraction = progress(movie)
                     CollectionMovieCard(
                         movie = movie,
                         fallbackPosterUrl = collection.imageUrl,
@@ -326,11 +321,7 @@ fun CollectionDetailSheet(
                                 handler(collection, movie)
                             }
                         },
-                        modifier = if (idx == focusIdx) {
-                            Modifier.focusRequester(primaryFocusRequester)
-                        } else {
-                            Modifier
-                        }
+                        modifier = navigation.row(idx)
                     )
                 }
             }

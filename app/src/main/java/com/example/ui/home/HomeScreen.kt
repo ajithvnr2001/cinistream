@@ -1597,7 +1597,8 @@ private fun HistoryStreamCard(
 
                     Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Text(
-                            text = item.title,
+                            text = if (format.isYouTubeFormat) com.example.model.youTubeHistoryTitle(item.title, item.seriesTitle)
+                                else item.title,
                             style = MaterialTheme.typography.titleSmall,
                             color = MaterialTheme.colorScheme.onSurface,
                             maxLines = 1,

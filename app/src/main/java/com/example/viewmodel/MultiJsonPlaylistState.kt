@@ -190,7 +190,9 @@ object MultiJsonPlaylistReducer {
         if (updatedMap.isEmpty()) return state
         fun mergePreservingHydration(existing: JsonPlaylistItem): JsonPlaylistItem {
             val patch = updatedMap[existing.id] ?: return existing
-            return if (existing.isYouTubePlaylist && existing.seasons.isNotEmpty() && patch.seasons.isEmpty()) {
+            // Metadata work can finish after a sort change or a YouTube refresh. Never roll
+            // the queue or selection back to the snapshot sent to the IMDb worker.
+            return if (existing.isYouTubePlaylist) {
                 patch.copy(
                     seasons = existing.seasons,
                     sortOrder = existing.sortOrder,
@@ -198,6 +200,8 @@ object MultiJsonPlaylistReducer {
                     remotePlaylistError = existing.remotePlaylistError,
                     remotePlaylistNote = existing.remotePlaylistNote
                 )
+            } else if (existing.isSeries) {
+                patch.copy(sortOrder = existing.sortOrder)
             } else {
                 patch
             }

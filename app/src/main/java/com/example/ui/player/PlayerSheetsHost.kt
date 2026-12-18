@@ -316,6 +316,7 @@ internal fun PlayerModalSheetsHost(
     epgState: EpgUiState,
     favoriteMediaKeys: Set<String>,
     jsonPlaylistLabel: String?,
+    catalogBrowser: CatalogBrowserState,
     jsonPlaylistItems: List<JsonPlaylistItem>,
     jsonPlaylists: List<LoadedJsonPlaylist>,
     selectedJsonPlaylistId: String?,
@@ -747,6 +748,7 @@ internal fun PlayerModalSheetsHost(
 
     if (showJsonSheet && (jsonPlaylistItems.isNotEmpty() || jsonPlaylists.isNotEmpty())) {
         JsonPlaylistSheet(
+            browser = catalogBrowser,
             sourceLabel = jsonPlaylistLabel,
             items = jsonPlaylistItems,
             activeItemId = activeJsonItemId,

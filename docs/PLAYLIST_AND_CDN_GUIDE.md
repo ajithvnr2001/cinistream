@@ -1,5 +1,7 @@
 # Playlists, Collections, External Audio, YouTube, Live TV EPG, WebDAV & Hybrid CDN Guide
 
+**Using 1.58?** Start with the [v5 guide](PLAYLIST-v5.md) and [mixed example](../eg-playlist-v5.json). They cover optional labels, filters, exact episode and list searches, TV navigation and YouTube's own quality menu. Older playlist shapes below remain supported.
+
 Start with `eg-playlist.json` for movies and series, `eg-playlist-v2.json` for collections, `eg-playlist-v3.json` for external audio and `eg-playlist-v4.json` for YouTube. The player also accepts M3U channel lists with XMLTV guides. When a guide finishes loading, the open channel sheet updates Now/Next. Alternate channel names support lookup without increasing the program count.
 
 ---
@@ -296,13 +298,13 @@ CineStream v1.52 extends the existing catalog, series, and playback architecture
 - Mixed v3 + v4 catalogs — existing HLS/DASH/MP4/MKV movies, collections, and series coexist seamlessly alongside YouTube items.
 
 ### Non-Destructive Sorting & Synchronized Auto-Next (`EpisodeSortEngine` & `YouTubePlaybackQueueEngine`)
-- Choose **`Original`**, **`Oldest First`**, **`Newest First`**, **`Title A–Z`**, or **`Title Z–A`** directly inside `SeriesDetailSheet` (or pre-select via `"sortOrder"` in `eg-playlist-v4.json`).
+- Choose **Original**, **Oldest**, **Newest**, **A–Z** or **Z–A**. Version 1.58 also offers **Ep ↑** and **Ep ↓** for numbered episodes. See [playlist v5](PLAYLIST-v5.md) for the `sortOrder` values and how to search by episode number or list position.
 - Chronological sorting uses actual publication timestamps (`publishedAt`), placing items without dates deterministically at the end.
-- Both the visible list and the **Prev / Next / Continuous Auto-Next** playback queue always follow the active sort order, skipping private, deleted, or embed-restricted items cleanly without infinite loops and stopping cleanly at the end of the playlist.
+- Previous, Next and continuous playback follow the chosen order, skip rows already marked unavailable and stop at the end. Search and watch filters narrow the visible list without cutting items out of the queue.
 
 ### Compliant Playback, Quota & Platform Limitations
 - **Official Embedded Playback Only:** YouTube & YouTube Music items play through the official **YouTube IFrame Player API** (`https://www.youtube.com/iframe_api`) inside a hardened, sandboxed `WebView` (`YouTubePlayerSurfaceHost`). Offline downloading is disabled for YouTube content, and no unauthorized media extraction or DRM bypass is performed.
 - **Metadata Loading & Quota:**
-  - Setting optional **`YOUTUBE_API_KEY`** in the AI Studio **Secrets** panel (injected via `BuildConfig.YOUTUBE_API_KEY`; see `.env.example`) enables official **YouTube Data API v3** loading with multi-page `playlistItems` pagination (up to 20 pages / 1,000 items), batched `/videos` duration & exact `publishedAt` enrichment, and upfront `embeddable`/`privacyStatus` detection. Subject to Google Cloud project daily API quota (10,000 units/day default).
+  - For longer playlists use the key icon in **JSON Catalog** or the playlist itself. A device-local YouTube Data API v3 key enables up to 20 pages / 1,000 items with batched duration, date and availability checks. Use a restricted key and respect your quota. Keep it out of feeds, Git and distributed APKs.
   - Without `YOUTUBE_API_KEY` (or if API quota is exhausted), CineStream falls back automatically to official keyless YouTube endpoints (**oEmbed** for single videos/tracks and the public **Atom RSS feed** for playlists, which YouTube caps at the ~15 most recent items without duration metadata).
-- **Playback restrictions:** Importing a title or playlist does not guarantee the provider will allow embedded playback. Codes 101 and 150 mean the embed was refused; they do not identify the reason. A playlist may advance to the next available item. For a standalone video or when no next item is available, **Retry** recreates the embedded player. **Open in YouTube** hands the link to an installed app or browser. If neither can open it, scan the QR code or use the displayed link.
+- **Playback restrictions:** Importing a title or playlist does not guarantee embedded playback. Version 1.58 can advance on a missing video (code 100). Codes 101 and 150 keep your selection for **Retry** or **Open in YouTube**. If no app or browser can open the link, scan the QR code or use the displayed link. **Quality** points to YouTube's settings and reports the stream level when available. CineStream's direct-stream selector remains separate.

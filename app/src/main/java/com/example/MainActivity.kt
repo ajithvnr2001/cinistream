@@ -48,6 +48,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import com.example.player.LocalNetworkClient
 import com.example.player.PlayerPlaybackState
 import com.example.ui.home.HomeScreen
+import com.example.ui.player.CatalogBrowserState
 import com.example.ui.player.CollectionDetailSheet
 import com.example.ui.player.DownloadQualitySheet
 import com.example.ui.player.DownloadsSheet
@@ -304,6 +305,10 @@ private fun CineStreamApp(
     val coroutineScope = rememberCoroutineScope()
     var showHomeM3uSheet by remember { mutableStateOf(false) }
     var showHomeJsonSheet by remember { mutableStateOf(false) }
+    val globalJsonState by viewModel.jsonPlaylistState.collectAsStateWithLifecycle()
+    val browser = remember(globalJsonState.selectedPlaylistId, globalJsonState.playlists.map { it.id }) {
+        CatalogBrowserState()
+    }
     var showPrivacySheet by remember { mutableStateOf(false) }
     var showWebRemoteDialog by remember { mutableStateOf(false) }
     var showDownloadsSheet by remember { mutableStateOf(false) }
@@ -587,6 +592,9 @@ private fun CineStreamApp(
                 jsonPlaylists = jsonPlaylistState.playlists,
                 selectedJsonPlaylistId = jsonPlaylistState.selectedPlaylistId,
                 activeJsonItemId = jsonPlaylistState.activeItemId,
+                catalogBrowser = browser,
+                externalBrowserOpen = showHomeJsonSheet || jsonPlaylistState.selectedSeriesForSheet != null ||
+                    jsonPlaylistState.selectedCollectionForSheet != null,
                 activeSeries = activeSeries,
                 activeEpisodeId = uiState.activeSession?.episodeId,
                 hasNextEpisode = hasNextEpisode,
@@ -597,6 +605,7 @@ private fun CineStreamApp(
                     // Stop playback and trim ExoPlayer buffers BEFORE popping back to HomeScreen
                     viewModel.exitPlayerAndReleaseBuffers()
                     navController.popBackStack()
+                    if (browser.exitPlayer()) showHomeJsonSheet = true
                 },
                 onPauseAndSave = viewModel::pauseAndPersistProgress,
                 onTogglePlayPause = viewModel.playerManager::togglePlayPause,
@@ -762,6 +771,7 @@ private fun CineStreamApp(
         val jsonPlaylistState by viewModel.jsonPlaylistState.collectAsStateWithLifecycle()
         if (jsonPlaylistState.allItems.isNotEmpty()) {
             JsonPlaylistSheet(
+                browser = browser,
                 sourceLabel = jsonPlaylistState.sourceLabel,
                 items = jsonPlaylistState.items,
                 activeItemId = jsonPlaylistState.activeItemId,
@@ -821,17 +831,23 @@ private fun CineStreamApp(
         )
     }
 
-    val globalJsonState by viewModel.jsonPlaylistState.collectAsStateWithLifecycle()
     val globalEpisodeProgress by viewModel.episodeProgressMap.collectAsStateWithLifecycle()
     val globalHasYouTubeApiKey by viewModel.hasYouTubeApiKey.collectAsStateWithLifecycle()
     val selectedSeries = globalJsonState.selectedSeriesForSheet
     if (selectedSeries != null) {
         SeriesDetailSheet(
             series = selectedSeries,
-            activeEpisodeId = globalJsonState.activeEpisodeId,
+            initialChildId = browser.initialChild(selectedSeries.id),
+            activeEpisodeId = globalJsonState.activeEpisodeId.takeIf { selectedSeries.id == globalJsonState.activeItemId },
             episodeProgressMap = globalEpisodeProgress,
-            onDismiss = viewModel::dismissSeriesSheet,
-            onSelectEpisode = viewModel::playSeriesEpisode,
+            onDismiss = {
+                viewModel.dismissSeriesSheet()
+                if (browser.closeDetail(selectedSeries.id)) showHomeJsonSheet = true
+            },
+            onSelectEpisode = { series, episode ->
+                browser.play(series.id)
+                viewModel.playSeriesEpisode(series, episode)
+            },
             onSelectSortOrder = { order -> viewModel.setSeriesSortOrder(selectedSeries.id, order) },
             onRefreshYouTubePlaylist = { viewModel.refreshYouTubePlaylistItem(selectedSeries) },
             hasYouTubeApiKey = globalHasYouTubeApiKey,
@@ -843,11 +859,18 @@ private fun CineStreamApp(
     if (selectedCollection != null) {
         CollectionDetailSheet(
             collection = selectedCollection,
-            activeMovieId = globalJsonState.activeEpisodeId,
+            initialChildId = browser.initialChild(selectedCollection.id),
+            activeMovieId = globalJsonState.activeEpisodeId.takeIf { selectedCollection.id == globalJsonState.activeItemId },
             movieProgressMap = globalEpisodeProgress,
             isEnrichingImdb = globalJsonState.isEnrichingImdb,
-            onDismiss = viewModel::dismissCollectionSheet,
-            onSelectMovie = viewModel::playCollectionMovie,
+            onDismiss = {
+                viewModel.dismissCollectionSheet()
+                if (browser.closeDetail(selectedCollection.id)) showHomeJsonSheet = true
+            },
+            onSelectMovie = { collection, film ->
+                browser.play(collection.id)
+                viewModel.playCollectionMovie(collection, film)
+            },
             onDownloadMovie = if (!isTvDevice) viewModel::downloadCollectionMovie else null
         )
     }
